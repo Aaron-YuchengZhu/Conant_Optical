@@ -56,7 +56,7 @@ foreach ($r in $d.Orders) {
     }
     $mapRows += ,@{
         Cells = @($i, $r.Order, $r.POProduct, $r.PIDesc, $r.CompanyByPo, $r.CompanyByPi, $r.MergeNames,
-            $r.NameVerdict, $r.NameStatus, $r.NameLoc, $r.NameNote)
+            $r.NameVerdict, $r.NameStatus, $r.NameLoc, $r.NameNote, $r.NameEvidence)
         Bad = ($r.NameVerdict -ne '已映射')
     }
 }
@@ -111,22 +111,119 @@ $infoRows = @(
     ,@{ Cells = @('价格核对', "一致 $okPrice / $orderCount"); Bad = ($okPrice -ne $orderCount) }
     ,@{ Cells = @('PI 合计金额', $total); Bad = $false }
     ,@{ Cells = @('文件基准', "$($d.Meta.BaselineNote)  基准文件：$($d.Meta.BaselinePath)"); Bad = $false }
-    ,@{ Cells = @('工作表', 'PI核对 / 品名映射 / 异常清单 / 待甄别 / 文件索引 / 对照表_客户来单 / 对照表_发票品名'); Bad = $false }
+    ,@{ Cells = @('工作表', '综合汇报（先看这页） / 说明 / PI核对 / 品名映射 / 异常清单 / 待甄别 / 文件索引 / 对照表_客户来单 / 对照表_发票品名'); Bad = $false }
     ,@{ Cells = @('注意', '待确认与不一致项需人工确认后再对外开票，不要直接改数'); Bad = $true }
 )
 
+# ---------------- 综合汇报页（第一个 sheet：只放结论、缺件、待补、待复核 + 导航） ----------------
+function ActionFor([string]$type) {
+    switch -Wildcard ($type) {
+        '文件缺失' { '请补充缺失单据后重跑' }
+        '品名复核' { '请确认四方写法（对照表 / PO / 发票 / 二维表），必要时补对照表后重跑' }
+        '二维表品名' { '请确认二维表是否被改（同 sheet 品名冲突），确认后重跑' }
+        '品名' { '请确认品名写法或补对照表，确认后重跑' }
+        '品名未核对' { '请补充品名对照表或 U8 客户码后重跑' }
+        '数量' { '请核对二维表与来源单据数量，改单后重跑' }
+        '价格' { '请核对发票行金额与总额，改单后重跑' }
+        '文件变动' { '文件内容与基准不一致，请确认改动是否预期' }
+        '基准表被改动' { '对照表被改动，本次品名结论不可信，请确认' }
+        '单据重复' { '同一订单多张发票，请确认用哪一张' }
+        default { '请人工确认' }
+    }
+}
+$shortType = @{ '品名复核' = '品名对不上'; '二维表品名' = '二维表品名被改'; '品名' = '品名对不上'; '数量' = '数量对不上'; '价格' = '发票金额对不上'; '文件缺失' = '缺少单据'; '文件变动' = '文件被改动'; '基准表被改动' = '对照表被改动'; '单据重复' = '单据重复'; '品名未核对' = '缺品名对照表' }
+
+$issuesByOrder = @{}
+foreach ($x in $d.Issues) {
+    if (-not $issuesByOrder.ContainsKey($x.Order)) { $issuesByOrder[$x.Order] = @() }
+    $issuesByOrder[$x.Order] += $x
+}
+$badOrderList = @($d.Issues | ForEach-Object { $_.Order } | Select-Object -Unique)
+$pendingOrderList = @($d.Pending | Where-Object { $_ } | ForEach-Object { $_.Order } | Select-Object -Unique)
+$pendingOnlyList = @($pendingOrderList | Where-Object { $badOrderList -notcontains $_ })
+$okOrderList = @($d.Orders | Where-Object { $badOrderList -notcontains $_.Order -and $pendingOnlyList -notcontains $_.Order })
+
+$sumRows = @()
+$sumRows += ,@{ Cells = @('共 ' + $orderCount + ' 单：' + $okOrderList.Count + ' 单通过 / ' + ($badOrderList.Count) + ' 单需处理 / ' + $pendingOnlyList.Count + ' 单待甄别'); Level = 0 }
+$sumRows += ,@{ Cells = @('运行指纹：' + $d.Meta.RunId + '　脚本版本 ' + $d.Meta.ScriptVersion + '　生成时间 ' + $d.Meta.GeneratedAt); Level = 0 }
+$sumRows += ,@{ Cells = @(''); Level = 0 }
+$sumRows += ,@{ Cells = @('一、需要你处理（' + $badOrderList.Count + ' 单）'); Level = 3 }
+$sumRows += ,@{ Cells = @('订单号', '问题', '一句话结论 / 动作'); Level = 3 }
+foreach ($o in $badOrderList) {
+    foreach ($x in @($issuesByOrder[$o])) {
+        $t = if ($shortType[$x.Type]) { $shortType[$x.Type] } else { $x.Type }
+        $one = if ($x.Summary) { $x.Summary } else { ("$($x.Detail)" -split '：')[0] }
+        $sumRows += ,@{ Cells = @($o, $t, "$one（$(ActionFor $x.Type)）"); Level = 1 }
+    }
+}
+$sumRows += ,@{ Cells = @(''); Level = 0 }
+
+# 缺件清单（文件缺失类 + 业务确认豁免的「本单无 PI」）
+$sumRows += ,@{ Cells = @('二、缺件清单（缺什么 / 哪一单）'); Level = 3 }
+$missRows = @()
+foreach ($x in $d.Issues) {
+    if ($x.Type -ne '文件缺失') { continue }
+    $missRows += ,@{ Cells = @($x.Order, $x.Summary, '请补齐后重跑'); Level = 2 }
+}
+foreach ($o in $d.Orders) {
+    if ($o.PriceVerdict -eq '未核对' -and $o.NameVerdict -ne '未核对') {
+        $missRows += ,@{ Cells = @($o.Order, '本单无 PI（业务确认，不计入缺失）', '价格未核对，数量/品名已照常核对'); Level = 2 }
+    }
+}
+if (-not $missRows.Count) { $missRows += ,@{ Cells = @('（无）', '', ''); Level = 0 } }
+$sumRows += $missRows
+$sumRows += ,@{ Cells = @(''); Level = 0 }
+
+# 请补充材料（有映射源缺失的订单）
+$sumRows += ,@{ Cells = @('三、请补充材料（不补就无法核对，补齐后告诉我重跑）'); Level = 3 }
+$needRows = @()
+foreach ($o in $d.Orders) {
+    if ($o.NameVerdict -eq '未核对') { $needRows += ,@{ Cells = @($o.Order, '缺品名对照表 / U8 客户码', '补对照表或补录 U8 客户存货分类后重跑'); Level = 2 } }
+}
+if (-not $needRows.Count) { $needRows += ,@{ Cells = @('（无）', '', ''); Level = 0 } }
+$sumRows += $needRows
+$sumRows += ,@{ Cells = @(''); Level = 0 }
+
+# 请人工复核（近似映射 / 二维表冲突 / 金额不符 / 待甄别）
+$sumRows += ,@{ Cells = @('四、请人工复核（有证据但需人确认，明细见对应 sheet）'); Level = 3 }
+$reviewRows = @()
+foreach ($o in $d.Orders) {
+    if ($o.NameVerdict -in @('近似映射', '不一致')) {
+        $reviewRows += ,@{ Cells = @($o.Order, "品名$($o.NameVerdict)", "确认写法是否同一产品（证据见「品名映射」页）；有异议直接说明，我重跑"); Level = 2 }
+    }
+}
+foreach ($x in $d.Issues) {
+    if ($x.Type -eq '二维表品名') { $reviewRows += ,@{ Cells = @($x.Order, '二维表同 sheet 品名冲突', "见「异常清单」页定位单元格；确认是否被改后重跑"); Level = 2 } }
+    if ($x.Type -eq '价格') { $reviewRows += ,@{ Cells = @($x.Order, '发票金额对不上', '见「PI核对」页行号复算；改票后重跑'); Level = 2 } }
+}
+foreach ($p in @($d.Pending)) {
+    if (-not $p) { continue }
+    $reviewRows += ,@{ Cells = @($p.Order, '待甄别：' + $p.Summary, '若无异议回复「确认无误」，我归档；需改请说明'); Level = 2 }
+}
+if (-not $reviewRows.Count) { $reviewRows += ,@{ Cells = @('（无）', '', ''); Level = 0 } }
+$sumRows += $reviewRows
+$sumRows += ,@{ Cells = @(''); Level = 0 }
+$sumRows += ,@{ Cells = @('五、明细在哪一页'); Level = 3 }
+$sumRows += ,@{ Cells = @('PI核对', '每单一行：数量/金额/品名 + PI 明细（数量×单价）', '逐单复算看这里'); Level = 0 }
+$sumRows += ,@{ Cells = @('品名映射', 'PO / PI / 二维表三方品名 + 映射状态 + 证据链', '品名为什么这么判，看这里'); Level = 0 }
+$sumRows += ,@{ Cells = @('异常清单', '每条问题的位置（文件/工作表/单元格）与需确认动作', '转给业务核对用'); Level = 0 }
+$sumRows += ,@{ Cells = @('待甄别', '弱证据项，不计入异常数', '顺手核对写法'); Level = 0 }
+$sumRows += ,@{ Cells = @('文件索引 / 对照表_*', '本次用到的输入文件与对照表原文', '追溯数据来源'); Level = 0 }
+
+
 # ---------------- 写 XLSX ----------------
 $sheets = @(
-    @{ Name = '说明'; Rows = $infoRows; Widths = @(18, 110); ColStyles = @(7, 2); NoHeader = $true; Title = $(if ($d.Meta.ReportTitle) { $d.Meta.ReportTitle } else { '订单三方核对报告' }) },
+    @{ Name = '综合汇报'; Rows = $sumRows; Widths = @(26, 44, 78); ColStyles = @(2, 2, 5); NoHeader = $true; Title = $(if ($d.Meta.ReportTitle) { $d.Meta.ReportTitle } else { '订单三方核对报告' }) + ' · 综合汇报' },
+    @{ Name = '说明'; Rows = $infoRows; Widths = @(18, 110); ColStyles = @(7, 2); NoHeader = $true; Title = '说明与运行指纹' },
     @{ Name = 'PI核对'; Rows = $piRows
         Headers = @('序号', '订单号', 'PO下单日期', '发货日期', '客户PO品名', '发票(PI)品名', '公司品名(PI侧)', '内部任务单品名', 'PO数量(片)', '二维表合计(片)', 'PI数量(片)', 'PI明细(数量×单价)', '各行金额合计', '发票总金额', '行金额核对', '总额核对', '品名核对', '数量核对', '说明')
         Widths = @(5, 17, 12, 12, 34, 46, 38, 34, 10, 12, 10, 26, 13, 13, 11, 10, 11, 10, 60)
         ColStyles = @(6, 2, 2, 2, 2, 2, 2, 2, 6, 6, 6, 2, 4, 4, 2, 2, 2, 2, 5); RowHeight = 58
         TotalRow = @('合计', '', '', '', '', '', '', '', (@($d.Orders | ForEach-Object { [int]$_.POQty }) | Measure-Object -Sum).Sum, (@($d.Orders | ForEach-Object { [int]$_.MergeQty }) | Measure-Object -Sum).Sum, (@($d.Orders | ForEach-Object { [int]$_.PIQty }) | Measure-Object -Sum).Sum, '', [math]::Round((@($d.Orders | ForEach-Object { [double]$_.PILineTotal } | Measure-Object -Sum).Sum),2), $total, '', '', '', '', '') },
     @{ Name = '品名映射'; Rows = $mapRows
-        Headers = @('序号', '订单号', '客户PO品名', '发票(PI)品名', '公司品名(PO侧)', '公司品名(PI侧)', '内部任务单品名', '映射状态', '处理状态', '具体位置', '备注')
-        Widths = @(5, 17, 34, 46, 38, 38, 34, 12, 12, 60, 60)
-        ColStyles = @(6, 2, 2, 2, 2, 2, 2, 2, 2, 5, 5); RowHeight = 58 },
+        Headers = @('序号', '订单号', '客户PO品名', '发票(PI)品名', '公司品名(PO侧)', '公司品名(PI侧)', '内部任务单品名', '映射状态', '处理状态', '具体位置', '备注', '映射证据（对照表行号 / 方法 / 相似度）')
+        Widths = @(5, 17, 34, 46, 38, 38, 34, 12, 12, 60, 60, 80)
+        ColStyles = @(6, 2, 2, 2, 2, 2, 2, 2, 2, 5, 5, 5); RowHeight = 58 },
     @{ Name = '异常清单'; Rows = $issueRows
         Headers = @('订单号', '问题类型', '具体位置', '具体错误明细', '需人工确认')
         Widths = @(20, 16, 55, 92, 55); ColStyles = @(2, 2, 5, 5, 5); RowHeight = 60 },
@@ -178,11 +275,15 @@ for ($si = 0; $si -lt $sheets.Count; $si++) {
     for ($r = 0; $r -lt $sh.Rows.Count; $r++) {
         $row = $sh.Rows[$r]; $rn = $startData + $r; $vals = $row.Cells
         $styleBase = @(); foreach ($s in $sh.ColStyles) { $styleBase += $s }
-        if ($row.Bad) { for ($c = 0; $c -lt $styleBase.Count; $c++) { $styleBase[$c] = if ($styleBase[$c] -eq 5) { 10 } else { 9 } } }
+        # Level：1=需处理(红) 2=待复核/缺件(黄) 3=通过/节标题(绿)
+        if ($row.Level -eq 1) { $styleBase = @(9, 9, 10) }
+        elseif ($row.Level -eq 2) { $styleBase = @(14, 14, 14) }
+        elseif ($row.Level -eq 3) { $styleBase = @(13, 13, 13) }
+        elseif ($row.Bad) { for ($c = 0; $c -lt $styleBase.Count; $c++) { $styleBase[$c] = if ($styleBase[$c] -eq 5) { 10 } else { 9 } } }
         $htAttr = if ($sh.RowHeight) { " ht=""$($sh.RowHeight)"" customHeight=""1""" } else { '' }
         [void]$sb.Append("<row r=""$rn""$htAttr>")
         for ($c = 0; $c -lt $vals.Count; $c++) {
-            $v = $vals[$c]; $st = $styleBase[$c]; $ref = (ColLetter ($c + 1)) + $rn
+            $v = $vals[$c]; $st = if ($c -lt $styleBase.Count) { $styleBase[$c] } else { 2 }; $ref = (ColLetter ($c + 1)) + $rn
             if ($null -eq $v -or "$v" -eq '') { [void]$sb.Append("<c r=""$ref"" s=""$st""/>"); continue }
             if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
                 [void]$sb.Append("<c r=""$ref"" s=""$st""><v>$v</v></c>")
@@ -237,10 +338,10 @@ $styles = @'
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <numFmts count="2"><numFmt numFmtId="164" formatCode="0.00"/><numFmt numFmtId="165" formatCode="#,##0.00"/></numFmts>
 <fonts count="5"><font><sz val="10"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font><font><b/><sz val="16"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><color rgb="FFC00000"/><name val="微软雅黑"/></font></fonts>
-<fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F4E79"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F2"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFDE9E9"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDDEBF7"/><bgColor indexed="64"/></patternFill></fill></fills>
+<fills count="8"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F4E79"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F2"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFDE9E9"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDDEBF7"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE2EFDA"/><bgColor indexed="64"/></patternFill></fill></fills>
 <borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="13">
+<cellXfs count="17">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
 <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
 <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>
@@ -254,6 +355,10 @@ $styles = @'
 <xf numFmtId="0" fontId="4" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
 <xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>
 <xf numFmtId="165" fontId="3" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="0" fontId="3" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="3" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
 </cellXfs>
 </styleSheet>
 '@

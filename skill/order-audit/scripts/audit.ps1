@@ -13,7 +13,8 @@ param(
     [switch]$SkipMergeQty,
     [string]$Baseline,
     [switch]$AcceptBaseline,
-    [switch]$AcceptMappingBaseline
+    [switch]$AcceptMappingBaseline,
+    [string]$MapDiag                # 诊断：把每单的品名匹配证据（含候选/签名/相似度）写成 JSON，供人工复核
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -290,6 +291,69 @@ try { $xl.EnableEvents = $false } catch {}
 try { $xl.AskToUpdateLinks = $false } catch {}
 try { $xl.EnableAnimations = $false } catch {}
 
+# ---- CSV 原生读取（PO 常见形态：EDI 导出 / 客户 CSV，不再要求业务手工转 Excel）----
+# 编码：BOM（UTF-16LE / UTF-8）优先；无 BOM 时先按严格 UTF-8 试，失败退 GB18030(936)
+function Read-CsvText([string]$path) {
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2) }
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3) }
+    $strict = New-Object System.Text.UTF8Encoding($false, $true)
+    try { return $strict.GetString($bytes) } catch {}
+    try { return [System.Text.Encoding]::GetEncoding(936).GetString($bytes) } catch { return [System.Text.Encoding]::UTF8.GetString($bytes) }
+}
+# 按分隔符切字段，支持双引号包裹、引号内 "" 转义（返回字段数组，调用方用 @() 收）
+function Split-CsvFields([string]$line, [string]$delim) {
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $line) { return @('') }
+    $sb = New-Object System.Text.StringBuilder
+    $inQ = $false
+    for ($i = 0; $i -lt $line.Length; $i++) {
+        $ch = $line[$i]
+        if ($inQ) {
+            if ($ch -eq '"') {
+                if ($i + 1 -lt $line.Length -and $line[$i + 1] -eq '"') { [void]$sb.Append('"'); $i++ }
+                else { $inQ = $false }
+            } else { [void]$sb.Append($ch) }
+        } else {
+            if ($ch -eq '"') { $inQ = $true }
+            elseif ("$ch" -eq $delim) { $out.Add($sb.ToString()); [void]$sb.Clear() }
+            else { [void]$sb.Append($ch) }
+        }
+    }
+    $out.Add($sb.ToString())
+    return $out.ToArray()
+}
+# 分隔符嗅探：按「非空字段数」打分，避免被行尾的 ,,,,,, 骗走（VSA 的 EDI 就是 ; 分隔 + 尾部逗号）
+function Get-CsvDelimiter([string[]]$lines) {
+    $best = ','; $bestScore = -1
+    foreach ($d in @(';', "`t", ',', '|')) {
+        $score = 0
+        foreach ($ln in @($lines | Select-Object -First 3)) {
+            $f = @(Split-CsvFields $ln $d)
+            if ($f.Count -ge 2) { $score += @($f | Where-Object { "$_".Trim() -ne '' }).Count }
+        }
+        if ($score -gt $bestScore) { $bestScore = $score; $best = $d }
+    }
+    $best
+}
+# 读出整张表：返回「行数组」的数组，每行按最大列数补齐成等长字符串数组
+function Read-CsvMatrix([string]$path) {
+    $text = Read-CsvText $path
+    $lines = @($text -split "\r\n|\n|\r" | Where-Object { $_.Trim() -ne '' })
+    if (-not $lines.Count) { return ,@() }
+    $d = Get-CsvDelimiter $lines
+    $rows = @()
+    foreach ($ln in $lines) { $rows += ,@(Split-CsvFields $ln $d) }
+    $maxc = 0
+    foreach ($r in $rows) { if ($r.Count -gt $maxc) { $maxc = $r.Count } }
+    $out = @()
+    foreach ($r in $rows) {
+        $row = @()
+        for ($i = 0; $i -lt $maxc; $i++) { $row += $(if ($i -lt $r.Count) { "$($r[$i])".Trim() } else { '' }) }
+        $out += ,$row
+    }
+    $out
+}
 function Open-Wb([string]$path) {
     for ($i = 0; $i -lt 12; $i++) {
         try { return $xl.Workbooks.Open($path, 0, $true, [Type]::Missing, [Type]::Missing, [Type]::Missing, $true) } catch { Start-Sleep -Milliseconds 900 }
@@ -637,12 +701,17 @@ try {
                     }
                 }
                 # p2：优先发票列；无发票列时用客户列兜底（HLIN/MPG 等无发票列的对照表）
+                # 单元格内换行的多个品名要拆成多条分别匹配（对照表常见：一格写 75mm / 65mm 两个写法）
                 $invSrc = if ($invCol) { $invVal } else { $custVal }
                 $invSrcCol = if ($invCol) { $invCol } else { $custCol }
                 if ($invSrc) {
-                    $p2 += [pscustomobject]@{
-                        Invoice = $invSrc; Company = $compVal; Row = $r.Row
-                        InvoiceCol = (ColToLetter $invSrcCol); CompanyCol = $compColL; Sheet = $sh.Name
+                    $invColL = ColToLetter $invSrcCol
+                    foreach ($il in @("$invSrc" -split "[\r\n]+")) {
+                        $il = "$il".Trim(); if (-not $il) { continue }
+                        $p2 += [pscustomobject]@{
+                            Invoice = $il; Company = $compVal; Row = $r.Row
+                            InvoiceCol = $invColL; CompanyCol = $compColL; Sheet = $sh.Name
+                        }
                     }
                 }
             }
@@ -739,6 +808,11 @@ try {
             $t2 = $t -replace ',', ''
             if ([double]::TryParse($t2, $flt, $inv, [ref]$n)) { return $n }
         }
+        # 美式：千分位逗号 + 小数点，例 1,234.56 → 1234.56
+        if ($t -match '^[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$') {
+            $t2 = $t -replace ',', ''
+            if ([double]::TryParse($t2, $flt, $inv, [ref]$n)) { return $n }
+        }
         # 逗号小数（1–2 位），例 2,50 → 2.5
         if ($t -match '^[-+]?\d+,\d{1,2}$') {
             $t2 = $t -replace ',', '.'
@@ -780,6 +854,122 @@ try {
         $union = @($setA + $setB | Sort-Object -Unique).Count
         if ($union -eq 0) { return 0 }
         [math]::Round($inter / $union, 2)
+    }
+
+    # ---------- 品名分级匹配（只在原有「精确 / 归一化 / 近似≥0.7」全部失败后才启用）----------
+    # 目的：把「未收录」里真正能对上的写法差异救回来，同时不改动任何已经匹配上的行（HKO 回归因此零差异）
+    $script:sigCache = @{}
+    function Get-SigC([string]$s) {
+        if (-not $s) { return $null }
+        if ($script:sigCache.ContainsKey($s)) { return $script:sigCache[$s] }
+        $sg = ProductSig $s
+        $script:sigCache[$s] = $sg
+        $sg
+    }
+    $script:looseThreshold = 0.55
+    if ($custProfile.mapping -and $custProfile.mapping.fallbackThreshold) {
+        try { $script:looseThreshold = [double]$custProfile.mapping.fallbackThreshold } catch {}
+    }
+    # 别名归一：把各语区/各客户的常见缩写、折射率写法、直径写法压成同一个 token 串（仅兜底层使用）
+    function Get-AliasKey([string]$s) {
+        if (-not $s) { return '' }
+        $t = Norm-CommaDec $s
+        $t = $t.ToLower() -replace '[（）()]', ' ' -replace '[-_/\\]', ' ' -replace '￠', ' '
+        $t = $t -replace '(?<![\d.])1\.499(?![\d])', '1.50'
+        $t = $t -replace '(?<![\d.])1\.49(?![\d])', '1.50'
+        $t = [regex]::Replace($t, '\bd\s*(\d{2})\b', ' $1 ')
+        $t = [regex]::Replace($t, '(\d{2})\s*(?:mm|毫米)', '$1')
+        $t = [regex]::Replace($t, '\b(?:super\s*hmc|shmc|hard\s*multi(?:\s*coating)?|hmc)\b', 'hmc')
+        $t = [regex]::Replace($t, '\b(?:sh[\s-]*ht|super\s*ht|super\s*hard\s*ht)\b', 'shht')
+        $t = [regex]::Replace($t, '\b(?:uncoated|unc)\b', 'uc')
+        $t = [regex]::Replace($t, '\b(?:hard\s*coat(?:ing)?|hc)\b', 'hc')
+        $t = [regex]::Replace($t, 'uv\s*\+*\s*400|uv\s*\+\+', 'uv400')
+        $t = [regex]::Replace($t, '\b(?:semi[\s-]*finished|sf)\b', 'sf')
+        $t = [regex]::Replace($t, '\b(?:finished|finish|fs)\b', 'finished')
+        ($t -replace '[^a-z0-9.]+', ' ').Trim() -replace '\s+', ' '
+    }
+    # 扩展签名：把各客户/各语区的英文缩写先还原成词表能识别的写法，再算签名；UC 视同未写膜层
+    # 只在兜底层使用，不参与既有判定（因此不会改变已经匹配上的行）
+    function Get-LooseSig([string]$s) {
+        if (-not $s) { return $null }
+        $t = $s
+        $t = [regex]::Replace($t, '\bFASV\b', 'Aspheric Single Vision', 'IgnoreCase')
+        $t = [regex]::Replace($t, '\bFSV\b', 'Single Vision', 'IgnoreCase')
+        $t = [regex]::Replace($t, '\bFAS\b', 'Aspheric Single Vision', 'IgnoreCase')
+        $t = [regex]::Replace($t, '\bSFSV\b', 'Single Vision', 'IgnoreCase')
+        $t = [regex]::Replace($t, '\bPSH[\s-]*HT\b', 'SH-HT', 'IgnoreCase')
+        $t = [regex]::Replace($t, '\bLenticular\b', '白内障', 'IgnoreCase')
+        $t = $t -replace '白内障[球模模块片]*', '白内障'
+        $t = [regex]::Replace($t, '\bExecutive\b', '一线双光', 'IgnoreCase')
+        $t = [regex]::Replace($t, '\bHivex\b', '双光', 'IgnoreCase')
+        $sig = ProductSig $t
+        if ($sig) {
+            $p = $sig -split '\|'
+            if ($p.Count -ge 3) {
+                $coats = @(($p[2] -split '\+') | Where-Object { $_ -and $_ -ne 'UC' } | Sort-Object -Unique)
+                $p[2] = ($coats -join '+')
+                $sig = ($p -join '|')
+            }
+        }
+        $sig
+    }
+    # 去掉行尾「光度/范围」噪声（+-、--、-1.25、+2.50 等），只用于兜底层的「同一产品」判定
+    function Norm-StripPower([string]$s) {
+        if (-not $s) { return '' }
+        $t = $s.ToLower() -replace '\s+', ' '
+        $t = $t -replace '\s*(?:\+-|--|-\+|\+\s*-)\s*$', ''
+        $t = $t -replace '\s*(?:[-+]\d+(?:\.\d+)?\s*)+$', ''
+        $t = $t -replace '[^\p{L}\p{N}.]+', ' '
+        ($t -replace '\s+', ' ').Trim()
+    }
+    # 签名是否「够实」：折射率 + 产品类型都必须识别出来，否则两串都空也可能相等，会误判同一产品
+    function Test-SigUsable([string]$sig) {
+        if (-not $sig) { return $false }
+        $p = $sig -split '\|'
+        if ($p.Count -lt 5) { return $false }
+        return [bool]($p[0] -and $p[1])
+    }
+    # 兜底匹配：候选池里按 归一化相等 > 别名归一化 > 扩展签名5段 > 原签名5段 > 签名4段 > 相似度 排序，取最高
+    function Find-MapLoose([string]$desc, $pool, [string]$prop) {
+        if (-not $desc) { return $null }
+        $list = @($pool)
+        if (-not $list.Count) { return $null }
+        $dkey = MatchKey $desc
+        $dk = Get-AliasKey $desc
+        $dpw = Norm-StripPower $desc
+        $dsig = Get-SigC $desc
+        $dlsig = Get-LooseSig $desc
+        $ds4 = Sig4 $dsig
+        $cands = @()
+        foreach ($c in $list) {
+            $v = "$($c.$prop)".Trim()
+            if (-not $v) { continue }
+            $mkEq = [bool]($dkey -and (MatchKey $v) -eq $dkey)
+            $ck = Get-AliasKey $v
+            $aliasEq = [bool]($dk -and $ck -and $dk -eq $ck)
+            $pwEq = [bool]($dpw -and (Norm-StripPower $v) -eq $dpw)
+            $clsig = Get-LooseSig $v
+            $lsigOk = (Test-SigUsable $dlsig) -and (Test-SigUsable $clsig)
+            $lsigEq = [bool]($lsigOk -and $clsig -eq $dlsig)
+            $lsig4Eq = [bool]($lsigOk -and (Sig4 $clsig) -eq (Sig4 $dlsig))
+            $sim = Sim $v $desc
+            if (-not ($mkEq -or $aliasEq -or $pwEq -or $lsigEq -or $lsig4Eq -or $sim -ge $script:looseThreshold)) { continue }
+            $rank = if ($mkEq) { 7 } elseif ($aliasEq) { 6 } elseif ($pwEq) { 5 } elseif ($lsigEq) { 4 } elseif ($lsig4Eq) { 2 } else { 1 }
+            $cands += [pscustomobject]@{ Rec = $c; Rank = $rank; Sim = $sim; Value = $v }
+        }
+        if (-not $cands.Count) { return $null }
+        $top = @($cands | Sort-Object -Property @{ Expression = 'Rank'; Descending = $true }, @{ Expression = 'Sim'; Descending = $true })
+        $pick = $top[0]
+        $method = switch ($pick.Rank) {
+            7 { '归一化' }
+            6 { '别名归一化' }
+            5 { '去光度段一致' }
+            4 { '签名一致(扩展)' }
+            3 { '签名一致' }
+            2 { '签名一致(缺直径)' }
+            default { "近似($($pick.Sim))" }
+        }
+        [pscustomobject]@{ Rec = $pick.Rec; Method = $method; Score = $pick.Sim; Rank = $pick.Rank; Matched = $pick.Value; Candidates = @($top | Select-Object -First 3) }
     }
 
     # 直径提取：标记符（￠/Ø/直径/diam…）+ mm 两种写法，只认 40–90mm 的合理值
@@ -962,6 +1152,28 @@ try {
                 }
             }
             $out.Lines = $lines
+            # MPG 等模板：Description 列放的是整段说明/订单号，真正品名在另一列的 Product / Item 表头下
+            if ($lines.Count -ge 2) {
+                $uniq = @($lines | ForEach-Object { $_.Desc } | Select-Object -Unique)
+                $allNumeric = @($uniq | Where-Object { $_ -notmatch '^[\d\s.,-]+$' }).Count -eq 0
+                if ($allNumeric -or $uniq.Count -le 1) {
+                    $prodCol = 0
+                    for ($r = [Math]::Max(1, $headerRow); $r -le [Math]::Min($rows, $headerRow + 6); $r++) {
+                        for ($c = 1; $c -le $cols; $c++) {
+                            $t = "$(Get-BulkValue $vals $r $c $scalar)".Trim()
+                            if ($t -match '^(product|item|model|品名|商品|产品)$') { $prodCol = $c; break }
+                        }
+                        if ($prodCol) { break }
+                    }
+                    if ($prodCol) {
+                        foreach ($ln in $lines) {
+                            $d2 = "$(Get-BulkValue $vals $ln.Row $prodCol $scalar)".Trim()
+                            if ($d2) { $ln.Desc = $d2 }
+                        }
+                        $out.DescCol = ColToLetter $prodCol
+                    }
+                }
+            }
         } finally { $wb.Close($false) }
         $out
     }
@@ -976,12 +1188,22 @@ try {
         foreach ($me in $manifestEntries) {
             $o = "$($me.Order)".Trim().ToUpperInvariant()
             if (-not $o) { continue }
-            if (-not $orders.ContainsKey($o)) { $orders[$o] = [pscustomobject]@{ Order=$o; PI=$null; PO=$null; Merge=$null; Customer=$null; PoKey=$null; PIDeclared=$false } }
+            if (-not $orders.ContainsKey($o)) { $orders[$o] = [pscustomobject]@{ Order=$o; PI=$null; PO=$null; POFiles=@(); Merge=$null; Customer=$null; PoKey=$null; PIDeclared=$false } }
             if ($me.Customer) { $orders[$o].Customer = "$($me.Customer)" }
             if ($me.PoKey) { $orders[$o].PoKey = "$($me.PoKey)".Trim() }
             # 清单里写过 PI 字段（哪怕文件暂时找不到）→ 本单应当有 PI；没写 = 本单本来就不该有 PI
             if ("$($me.PI)".Trim()) { $orders[$o].PIDeclared = $true }
-            foreach ($role in @('PI', 'PO', 'Merge')) {
+            # PO 允许写成数组：一个订单多份 PO（如 VSA-071 的 6 份原始 CSV），数量合并求和
+            foreach ($p in @($me.PO)) {
+                if (-not $p) { continue }
+                $full = try { [System.IO.Path]::GetFullPath($(if ([System.IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $Root $p })) } catch { '' }
+                if (-not $full -or -not (Test-Path -LiteralPath $full)) { continue }
+                if (-not $seen.ContainsKey($full)) { $seen[$full] = $true; $files += Get-Item -LiteralPath $full }
+                $fileMeta[$full] = [pscustomobject]@{ Order=$o; Role='PO' }
+                $orders[$o].POFiles = @(@($orders[$o].POFiles) + $full | Where-Object { $_ })
+                if (-not $orders[$o].PO) { $orders[$o].PO = $full }
+            }
+            foreach ($role in @('PI', 'Merge')) {
                 $p = $me.$role
                 if (-not $p) { continue }
                 $full = try { [System.IO.Path]::GetFullPath($(if ([System.IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $Root $p })) } catch { '' }
@@ -1003,14 +1225,14 @@ try {
             }
             if (-not $o -or -not $role) { continue }
             $fileMeta[$f.FullName] = [pscustomobject]@{ Order=$o; Role=$role }
-            if (-not $orders.ContainsKey($o)) { $orders[$o] = [pscustomobject]@{ Order=$o; PI=$null; PO=$null; Merge=$null; Customer=$null; PoKey=$null; PIDeclared=$false } }
+            if (-not $orders.ContainsKey($o)) { $orders[$o] = [pscustomobject]@{ Order=$o; PI=$null; PO=$null; POFiles=@(); Merge=$null; Customer=$null; PoKey=$null; PIDeclared=$false } }
             if ($role -eq 'PI') { $orders[$o].PI = $f.FullName; $orders[$o].PIDeclared = $true }
-            elseif ($role -eq 'PO') { $orders[$o].PO = $f.FullName }
+            elseif ($role -eq 'PO') { $orders[$o].PO = $f.FullName; $orders[$o].POFiles = @($f.FullName) }
             elseif ($role -eq 'Merge') { $orders[$o].Merge = $f.FullName }
         }
     }
 
-    $results = @(); $issues = @(); $pending = @(); $total = 0.0
+    $results = @(); $issues = @(); $pending = @(); $total = 0.0; $diagRows = @()
     $manifestMode = ($manifestEntries.Count -gt 0)
     foreach ($o in ($orders.Keys | Sort-Object)) {
         $e = $orders[$o]
@@ -1043,97 +1265,121 @@ try {
         $piAmount = if ($null -ne $pi.TotalAmount) { [double]$pi.TotalAmount } else { [math]::Round((($piLines | ForEach-Object { $_.Calc } | Measure-Object -Sum).Sum), 2) }
         if ($piAmount) { $total += $piAmount }
 
-        # PO
+        # PO（xls/xlsx 走 Excel COM；.csv 原生读取，不再要求业务手工转格式；一个订单可有多份 PO，数量合并）
         $poProduct = ''; $poQty = $null; $orderDate = ''; $poProdRow = 0; $poProdCol = ''; $poSheet = ''
         $poMulti = $false; $poKeys = @(); $poKeyMissed = $false
-        $poFileName = if ($e.PO) { Split-Path $e.PO -Leaf } else { '' }
-        if ($e.PO) {
-            $wb = Open-Wb $e.PO
-            try {
-                $wsPo = $wb.Worksheets.Item(1); $poSheet = $wsPo.Name
-                $mx = @(Get-SheetMatrix $wsPo 30)
-                $poProdPat = (@($custProfile.labels.productInPo) | ForEach-Object { [regex]::Escape($_) }) -join '|'
-                $poQtyPat = (@($custProfile.labels.quantity) | ForEach-Object { [regex]::Escape($_) }) -join '|'
-                $poDatePat = (@($custProfile.labels.orderDate) | ForEach-Object { [regex]::Escape($_) }) -join '|'
+        $poFiles = @(@($e.POFiles) | Where-Object { $_ })
+        if (-not $poFiles.Count -and $e.PO) { $poFiles = @($e.PO) }
+        $poFileName = if ($poFiles.Count -gt 1) { (($poFiles | ForEach-Object { Split-Path $_ -Leaf }) -join ' + ') }
+                      elseif ($poFiles.Count -eq 1) { Split-Path $poFiles[0] -Leaf } else { '' }
+        $poQtyParts = @(); $poWarnings = @()
+        $poKeysAll = New-Object System.Collections.Generic.List[string]
+        if ($poFiles.Count) {
+            $poProdPat = (@($custProfile.labels.productInPo) | ForEach-Object { [regex]::Escape($_) }) -join '|'
+            $poQtyPat = (@($custProfile.labels.quantity) | ForEach-Object { [regex]::Escape($_) }) -join '|'
+            $poDatePat = (@($custProfile.labels.orderDate) | ForEach-Object { [regex]::Escape($_) }) -join '|'
+            $poKey = if ($e.PoKey) { "$($e.PoKey)".Trim() } else { '' }
+            foreach ($pf in $poFiles) {
+                $pfLeaf = Split-Path $pf -Leaf
+                $isCsv = ([System.IO.Path]::GetExtension($pf)).ToLowerInvariant() -eq '.csv'
+                $fProd = ''; $fQty = $null; $fRow = 0; $fCol = ''; $fSheet = ''; $fDate = ''
+                if ($isCsv) {
+                    $mxAll = @(Read-CsvMatrix $pf)
+                    $fSheet = $pfLeaf
+                } else {
+                    $wb = Open-Wb $pf
+                    try {
+                        $wsPo = $wb.Worksheets.Item(1); $fSheet = $wsPo.Name
+                        $rowsN = [Math]::Max(1, $wsPo.UsedRange.Rows.Count)
+                        $mxAll = @(Get-SheetMatrix $wsPo ([Math]::Min($rowsN, 5000)))
+                    } finally { $wb.Close($false) }
+                }
+                if (-not $poSheet) { $poSheet = $fSheet }
+                $mx = @($mxAll | Select-Object -First 30)
+                # 标签式（Product Type: / Quantity: / Order Date:）
                 for ($ri = 0; $ri -lt $mx.Count; $ri++) {
                     $row = $mx[$ri]
                     $joined = $row -join '|'
-                    if (-not $poProduct -and $joined -match $poProdPat) {
+                    if (-not $fProd -and $joined -match $poProdPat) {
                         $hit = Get-AfterAnyLabelCol $row @($custProfile.labels.productInPo)
-                        if ($hit) { $poProduct = $hit.Value; $poProdRow = $ri + 1; $poProdCol = ColToLetter $hit.Col }
+                        if ($hit) { $fProd = $hit.Value; $fRow = $ri + 1; $fCol = ColToLetter $hit.Col }
                     }
                     if ($joined -match $poDatePat) {
                         $od = Get-AfterAnyLabel $row @($custProfile.labels.orderDate)
                         if ($od) {
-                            if ($od -match '^\d{4,5}(\.\d+)?$') { $orderDate = ([datetime]'1899-12-30').AddDays([double]$od).ToString('yyyy-MM-dd') }
-                            elseif ($od -match '^\d{4}-\d{2}-\d{2}') { $orderDate = $od.Substring(0,10) }
+                            if ($od -match '^\d{4,5}(\.\d+)?$') { $fDate = ([datetime]'1899-12-30').AddDays([double]$od).ToString('yyyy-MM-dd') }
+                            elseif ($od -match '^\d{4}-\d{2}-\d{2}') { $fDate = $od.Substring(0,10) }
                         }
                     }
                     if ($joined -match $poQtyPat) {
                         $q = Get-AfterAnyLabel $row @($custProfile.labels.quantity)
                         $cn = Convert-Num "$q"
-                        if ($null -ne $cn) { $poQty = $cn }
-                        else { $qm = [regex]::Match("$q", '[+]?\d+(\.\d+)?'); if ($qm.Success) { $poQty = [double]$qm.Value } }
+                        if ($null -ne $cn) { $fQty = $cn }
+                        else { $qm = [regex]::Match("$q", '[+]?\d+(\.\d+)?'); if ($qm.Success) { $fQty = [double]$qm.Value } }
                     }
                 }
                 # 列表型 PO（每行一个商品 + 数量列）：表头含 Item Description / Quantity 时按列求和
-                if (-not $poProduct -or $null -eq $poQty) {
-                    $descPat = '^(item\s*description|description|item|品名|产品描述|描述)$'
-                    $qtyPat2 = '^(quantity|qty|数量|订单数量|order\s*qty)$'
-                    $hRow = -1; $dCol = 0; $qCol = 0
-                    for ($ri = 0; $ri -lt $mx.Count; $ri++) {
+                if (-not $fProd -or $null -eq $fQty) {
+                    $descPat = '^(item\s*description|description|item|品名|产品描述|描述|desc)$'
+                    $qtyPat2 = '^(quantity|qty|数量|订单数量|order\s*qty|menge)$'
+                    $hRow = -1; $dCol = 0; $qCol = 0; $keyCol = -1
+                    for ($ri = 0; $ri -lt $mxAll.Count; $ri++) {
                         $d = -1; $qq = -1
-                        for ($ci = 0; $ci -lt $mx[$ri].Count; $ci++) {
-                            $v = "$($mx[$ri][$ci])".Trim().ToLower()
+                        for ($ci = 0; $ci -lt $mxAll[$ri].Count; $ci++) {
+                            $v = "$($mxAll[$ri][$ci])".Trim().ToLower()
                             if ($v -match $descPat) { $d = $ci }
                             if ($v -match $qtyPat2) { $qq = $ci }
                         }
                         if ($d -ge 0 -and $qq -ge 0) { $hRow = $ri; $dCol = $d; $qCol = $qq; break }
                     }
-                    if ($hRow -ge 0) {
-                        $ur = $wsPo.UsedRange
-                        $rowsN = $ur.Rows.Count; $colsN = $ur.Columns.Count
-                        if ($rowsN -gt 1 -and $colsN -gt 1) {
-                            # 订单/批次列（Shipment / 订单号 / PO No）：用于识别「一个文件装多单」
-                            $keyCol = -1
-                            for ($ci = 0; $ci -lt $mx[$hRow].Count; $ci++) {
-                                $v = "$($mx[$hRow][$ci])".Trim().ToLower()
-                                if ($v -match '^(shipment|shipment\s*#|订单号|订单编号|p/?o\s*(number|no\.?|#)?|po\s*#|order\s*(no\.?|number|#)?)$') { $keyCol = $ci; break }
+                    if ($hRow -ge 0 -and $mxAll.Count -gt $hRow + 1) {
+                        # 订单/批次列（Shipment / 订单号 / PO No）：用于识别「一个文件装多单」
+                        for ($ci = 0; $ci -lt $mxAll[$hRow].Count; $ci++) {
+                            $v = "$($mxAll[$hRow][$ci])".Trim().ToLower()
+                            if ($v -match '^(shipment|shipment\s*#|订单号|订单编号|p/?o\s*(number|no\.?|#)?|po\s*#|order\s*(no\.?|number|#)?)$') { $keyCol = $ci; break }
+                        }
+                        $sum = 0.0; $firstDesc = ''; $matchedAny = $false
+                        $keys = New-Object System.Collections.Generic.List[string]
+                        for ($r = $hRow + 1; $r -lt $mxAll.Count; $r++) {
+                            $row = $mxAll[$r]
+                            $ds = if ($dCol -lt $row.Count) { "$($row[$dCol])".Trim() } else { '' }
+                            if (-not $ds) { continue }
+                            if ($poProdPat -and $ds -match $poProdPat) { continue }
+                            if ($ds -match '^(total|sub\s*total|grand\s*total|合计|小计|总计)') { continue }
+                            $kv = if ($keyCol -ge 0 -and $keyCol -lt $row.Count) { "$($row[$keyCol])".Trim() } else { '' }
+                            # 按 Shipment / 订单号 拆单：指定 PoKey 时只累计该单的行
+                            if ($poKey -and $keyCol -ge 0 -and $kv -ne $poKey) { continue }
+                            $qv = if ($qCol -lt $row.Count) { "$($row[$qCol])".Trim() } else { '' }
+                            $n = Convert-Num $qv
+                            if ($null -ne $n) { $sum += $n; $matchedAny = $true }
+                            elseif ($qv -and $qv -match '^[\d.,\s]+$') {
+                                $poWarnings += "$pfLeaf 第 $($r + 1) 行数量「$qv」数字格式歧义，未能解析"
                             }
-                            $vals = $wsPo.Range($wsPo.Cells.Item(1, 1), $wsPo.Cells.Item($rowsN, $colsN)).Value2
-                            $sum = 0.0; $firstDesc = ''; $matchedAny = $false
-                            $dc = $dCol + 1; $qc = $qCol + 1; $kc = $keyCol + 1
-                            $keys = New-Object System.Collections.Generic.List[string]
-                            $poKey = if ($e.PoKey) { "$($e.PoKey)".Trim() } else { '' }
-                            for ($r = $hRow + 2; $r -le $rowsN; $r++) {
-                                $ds = "$($vals[$r, $dc])".Trim()
-                                if (-not $ds) { continue }
-                                if ($poProdPat -and $ds -match $poProdPat) { continue }
-                                if ($ds -match '^(total|sub\s*total|grand\s*total|合计|小计|总计)') { continue }
-                                $kv = if ($keyCol -ge 0) { "$($vals[$r, $kc])".Trim() } else { '' }
-                                # 按 Shipment / 订单号 拆单：指定 PoKey 时只累计该单的行
-                                if ($poKey -and $keyCol -ge 0 -and $kv -ne $poKey) { continue }
-                                $n = Convert-Num "$($vals[$r, $qc])"
-                                if ($null -ne $n) { $sum += $n; $matchedAny = $true }
-                                if ($keyCol -ge 0 -and $kv -and -not $keys.Contains($kv)) { $keys.Add($kv) }
-                                if (-not $firstDesc) { $firstDesc = $ds }
-                            }
-                            if ($poKey -and $keyCol -ge 0) {
-                                if ($matchedAny) { $poQty = $sum; $poMulti = $false }
-                                else { $poKeyMissed = $true; $poKeys = @($poKey) }
-                            } else {
-                                if ($keys.Count -gt 1) { $poMulti = $true; $poKeys = @($keys) }
-                                if ($sum -gt 0 -and -not $poMulti) { $poQty = $sum }
-                            }
-                            if ($firstDesc) {
-                                # 去掉行尾光度段（-02.00 +01.25 R 之类），只留产品名用于映射
-                                $firstDesc = ($firstDesc -replace '\s*([-+]\d+(\.\d+)?\s*){2,}([RL])?.*$', '').Trim()
-                                if (-not $poProduct) { $poProduct = $firstDesc; $poProdRow = $hRow + 2; $poProdCol = ColToLetter ($dCol + 1) }
-                            }
+                            if ($keyCol -ge 0 -and $kv -and -not $keys.Contains($kv)) { $keys.Add($kv) }
+                            if (-not $firstDesc) { $firstDesc = $ds }
+                        }
+                        if ($poKey -and $keyCol -ge 0) {
+                            if ($matchedAny) { $fQty = $sum; $poMulti = $false }
+                            else { $poKeyMissed = $true; $poKeys = @($poKey) }
+                        } else {
+                            if ($keys.Count -gt 1) { $poMulti = $true; foreach ($k in $keys) { if (-not $poKeysAll.Contains($k)) { $poKeysAll.Add($k) } } }
+                            if ($sum -gt 0 -and -not $poMulti) { $fQty = $sum }
+                        }
+                        if ($firstDesc) {
+                            # 去掉行尾光度段（-02.00 +01.25 R 之类），只留产品名用于映射
+                            $firstDesc = ($firstDesc -replace '\s*([-+]\d+(\.\d+)?\s*){2,}([RL])?.*$', '').Trim()
+                            if (-not $fProd) { $fProd = $firstDesc; $fRow = $hRow + 1; $fCol = ColToLetter ($dCol + 1) }
                         }
                     }
                 }
-            } finally { $wb.Close($false) }
+                if (-not $poProduct -and $fProd) { $poProduct = $fProd; $poProdRow = $fRow; $poProdCol = $fCol }
+                if (-not $orderDate -and $fDate) { $orderDate = $fDate }
+                if ($null -ne $fQty) { $poQtyParts += [pscustomobject]@{ File = $pfLeaf; Qty = $fQty } }
+                elseif ($mxAll.Count) { $poWarnings += "$pfLeaf 未解析出数量（表头/格式不识别）" }
+            }
+            if ($poQtyParts.Count) { $poQty = ($poQtyParts | Measure-Object -Property Qty -Sum).Sum }
+            if ($poKeysAll.Count) { $poKeys = @($poKeysAll) }
+            if ($poMulti -and -not $poKeys.Count) { $poMulti = $false }
         }
 
         # merged task sheet
@@ -1258,19 +1504,38 @@ try {
             $r1 = & $pickBest $r1c $mergeTargetSig
             $r1Method = '归一化'
         }
+        $r1Ev = $null
+        if (-not $r1 -and $poProduct) {
+            # 兜底层：别名归一化 / 签名一致 / 相似度；双向——客户也可能直接写我方品名
+            $loose = Find-MapLoose $poProduct $p1 'Customer'
+            if (-not $loose) { $loose = Find-MapLoose $poProduct $p1 'Company' }
+            if ($loose) { $r1 = $loose.Rec; $r1Method = $loose.Method; $r1Ev = $loose }
+            else { $r1Method = '未命中' }
+        }
         $lineRes = @()
         $piFileName = if ($e.PI) { Split-Path $e.PI -Leaf } else { '' }
         foreach ($ln in $piLines) {
             $rrc = @($p2 | Where-Object { $_.Invoice.Trim() -eq $ln.Desc.Trim() })
             $rr = & $pickBest $rrc $mergeTargetSig
-            $m = '精确'; $best = $null; $bestScore = 0
+            $m = '精确'; $best = $null; $bestScore = 0; $looseEv = $null
             if (-not $rr) {
                 foreach ($c in $p2) { $s = Sim $c.Invoice $ln.Desc; if ($s -gt $bestScore) { $bestScore = $s; $best = $c } }
                 if ($best -and $bestScore -ge 0.7) { $rr = $best; $m = "近似($bestScore)" }
             }
+            if (-not $rr) {
+                # 兜底层：只在「精确 / 归一化 / 近似≥0.7」全部失败时启用
+                $loose = Find-MapLoose $ln.Desc $p2 'Invoice'
+                if (-not $loose) { $loose = Find-MapLoose $ln.Desc $p2 'Company' }
+                if ($loose) { $rr = $loose.Rec; $m = $loose.Method; $looseEv = $loose; if ($loose.Score) { $bestScore = $loose.Score } }
+            }
+            if ($rr -and $m -like '近似*') {
+                # 近似到了同一产品，但差异只是行尾光度/范围（+-、--、-1.25…）→ 视为直接命中
+                if ((Norm-StripPower $rr.Invoice) -eq (Norm-StripPower $ln.Desc)) { $m = '去光度段一致' }
+            }
+            if (-not $rr) { $m = '未命中' }
             $lineRes += [pscustomobject]@{
                 Desc = $ln.Desc; Map = $rr; Method = $m; Row = $ln.Row
-                Best = $best; BestScore = $bestScore
+                Best = $best; BestScore = $bestScore; Loose = $looseEv
                 Company = $(if ($rr) { $rr.Company } else { $null })
                 Sig = $(if ($rr) { ProductSig $rr.Company } else { $null })
                 Loc = "$piFileName / $($pi.Sheet) / $($pi.DescCol)$($ln.Row)"
@@ -1297,12 +1562,20 @@ try {
             }
             $nameNote = '发票品名未在对照表第二部分找到，待人工确认：' + ($parts -join '；')
         } else {
-            $fuzzy = @($lineRes | Where-Object { $_.Method -ne '精确' })
+            # 直接命中：精确 / 文本归一化 / 别名归一化 / 签名一致（含扩展）；其余按近似处理
+            $directMethods = @('精确', '归一化', '别名归一化', '去光度段一致', '签名一致', '签名一致(扩展)')
+            $fuzzy = @($lineRes | Where-Object { $directMethods -notcontains $_.Method })
             if ($fuzzy.Count) {
                 $nameVerdict = '近似映射'
                 $nameNote = '近似匹配，待人工确认：' + (($fuzzy | ForEach-Object {
-                    "「$($_.Desc)」（$($_.Loc)）≈ $(Map-Loc $_.Map '')「$($_.Map.Invoice)」相似度 $($_.Method -replace '近似','' -replace '[()]','')"
+                    $ev = if ($_.Loose -and $_.Loose.Rank -ge 2) { "分级匹配「$($_.Method)」" }
+                          else { "相似度 $($_.Method -replace '近似','' -replace '[()]','')" }
+                    "「$($_.Desc)」（$($_.Loc)）≈ $(Map-Loc $_.Map '')「$($_.Map.Invoice)」$ev"
                 }) -join '；')
+            }
+            $looseDirect = @($lineRes | Where-Object { $directMethods -contains $_.Method -and $_.Method -ne '精确' })
+            if ($looseDirect.Count) {
+                $nameNote += '；分级匹配证据：' + (($looseDirect | ForEach-Object { "「$($_.Desc)」→ $(Map-Loc $_.Map '')「$($_.Map.Invoice)」（$($_.Method)）" }) -join '；')
             }
             if ($sigPo -and $piSigs.Count) {
                 $poCore = ($sigPo -split '\|')[0..1] -join '|'
@@ -1417,6 +1690,43 @@ try {
         $nameLoc = (@($locParts) | Where-Object { $_ } | Select-Object -Unique) -join '；'
         $piIssueRow = if ($missing.Count) { $missing[0].Row } elseif ($fuzzy.Count) { $fuzzy[0].Row } else { $null }
 
+        # 映射证据链：用的是哪条对照表记录、第几行、什么方法、相似度多少（写进报告「品名映射」页）
+        $evidenceParts = @()
+        if ($r1Ev) { $evidenceParts += "PO「$poProduct」→ $(Map-Loc $r1 $r1.CompanyCol)「$companyByPo」（$r1Method，相似度 $($r1Ev.Score)）" }
+        foreach ($lr in @($lineRes | Where-Object { $_.Method -ne '精确' })) {
+            $evidenceParts += "PI「$($lr.Desc)」→ $(Map-Loc $lr.Map '')「$(if ($lr.Map) { $lr.Map.Invoice } else { '未命中' })」（$($lr.Method)$(if ($lr.BestScore) { "，相似度 $($lr.BestScore)" })）"
+        }
+        foreach ($lr in @($lineRes | Where-Object { -not $_.Map })) {
+            if ($lr.Best) { $evidenceParts += "PI「$($lr.Desc)」未命中；最近候选「$($lr.Best.Invoice)」（$(Map-Loc $lr.Best '')，相似度 $($lr.BestScore)）" }
+        }
+        if (-not $mappingAvailable) { $evidenceParts += "无可用对照表：$mappingNote" }
+        $nameEvidence = ($evidenceParts -join '；')
+
+        # 映射诊断（-MapDiag）：逐行记录 命中方法 / 候选 / 签名，用于判断「数据缺失」还是「规则可优化」
+        if ($MapDiag) {
+            $diagRows += [pscustomobject]@{
+                Order = $o; MappingKind = $mappingKind; MappingAvailable = $mappingAvailable
+                MappingNote = $mappingNote; P1Count = $p1.Count; P2Count = $p2.Count
+                POProduct = $poProduct; POMethod = $r1Method; POCompany = $companyByPo
+                NameVerdict = $nameVerdict; NameNote = $nameNote
+                Lines = @($lineRes | ForEach-Object {
+                    [pscustomobject]@{
+                        Desc = $_.Desc; Method = $_.Method; Score = $_.BestScore
+                        Matched = $(if ($_.Map) { "$($_.Map.Invoice)" } else { '' })
+                        MatchedRow = $(if ($_.Map) { $_.Map.Row } else { $null })
+                        MatchedCol = $(if ($_.Map) { $_.Map.InvoiceCol } else { '' })
+                        MatchedSheet = $(if ($_.Map) { $_.Map.Sheet } else { '' })
+                        Sig = $(if ($_.Map) { $_.Sig } else { '' })
+                        BestCandidate = $(if ($_.Best) { "$($_.Best.Invoice)" } else { '' })
+                        BestRow = $(if ($_.Best) { $_.Best.Row } else { $null })
+                        BestScore = $_.BestScore
+                        BestSig = $(if ($_.Best) { ProductSig "$($_.Best.Invoice)" } else { '' })
+                        DescSig = (ProductSig $_.Desc)
+                    }
+                })
+            }
+        }
+
         # price（不再比对对照表单价，只核对发票内部算术）
         $pair = if ($r1) { Num $r1.PairRaw } else { $null }
         $piece = if ($r1) { Num $r1.PieceRaw } else { $null }
@@ -1455,6 +1765,7 @@ try {
             else { '无法核价' }
 
         $qtyVerdict = '一致'; $qtyNote = ''
+        if ($poWarnings.Count) { $qtyNote += '；' + ($poWarnings -join '；') }
         if ($matrixLabelMismatch) {
             $qtyVerdict = '不一致'  # 内部不一致必须报警，不管外部数量是否相等
             $qtyNote += '二维表内部数量对不上（小计未同步）：' + ($mismatchDetails -join '；')
@@ -1489,7 +1800,7 @@ try {
             PILineCount=$piLines.Count; PILineTotal=$sumCalc; PIInvoiceTotal=$pi.TotalAmount
             LineCheck=$lineCheck; TotalCheck=$totalCheck
             PIAmount=$piAmount; PIQty=$piQty; MergeQty=$mergeQty
-            NameVerdict=$nameVerdict; NameNote=$nameNote.Trim('；'); NameLoc=$nameLoc
+            NameVerdict=$nameVerdict; NameNote=$nameNote.Trim('；'); NameLoc=$nameLoc; NameEvidence=$nameEvidence
             NameStatus=$(if ($nameVerdict -eq '已映射') { '—' } elseif ($nameVerdict -eq '未核对') { '未核对' } else { '待人工确认' })
             QtyVerdict=$qtyVerdict; QtyNote=$qtyNote.Trim('；')
             PriceVerdict=$priceVerdict; PriceNote=$priceNote.Trim('；')
@@ -1611,7 +1922,7 @@ try {
 
     # ---------- 运行指纹：每次运行都必须重新计算，用于证明"本次结果对应这批文件的当前内容" ----------
     # WorkBuddy 等 agent 不允许复用历史 memory / 旧 JSON / 旧报告；汇报时必须带上 RunId
-    $scriptVersion = '2026-11-24.6'
+    $scriptVersion = '2026-11-24.7'
     $inputHashes = foreach ($f in ($files | Sort-Object FullName)) {
         try {
             [pscustomobject]@{
@@ -1624,7 +1935,10 @@ try {
     }
     $inputHashes = @($inputHashes)
     $mappingHash = if ($Mapping) { (Get-FileHash $Mapping -Algorithm SHA256).Hash } else { '' }
-    $fpRaw = (($inputHashes | ForEach-Object { $_.SHA256 }) -join '') + $mappingHash + $scriptVersion
+    # 脚本自身也进指纹：同一版本号下改了代码，RunId 也必须变，杜绝「同名版本复用旧结论」
+    $scriptHash = ''
+    try { if ($PSCommandPath) { $scriptHash = (Get-FileHash $PSCommandPath -Algorithm SHA256).Hash } } catch {}
+    $fpRaw = (($inputHashes | ForEach-Object { $_.SHA256 }) -join '') + $mappingHash + $scriptVersion + $scriptHash
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $fpHash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($fpRaw))) -replace '-','')
     $runId = $fpHash.Substring(0, 12).ToLower()
@@ -1734,6 +2048,11 @@ try {
         }
         Orders=$results; Issues=$issues; Pending=$pending; Files=$fileRows
         MappingP1=$p1; MappingP2=$p2
+    }
+    if ($MapDiag) {
+        $diagJson = $diagRows | ConvertTo-Json -Depth 8
+        Set-Content $MapDiag $diagJson -Encoding UTF8
+        Write-Output "MapDiag: $MapDiag ($($diagRows.Count) orders)"
     }
     $data | ConvertTo-Json -Depth 6 | Set-Content $Out -Encoding UTF8
 
