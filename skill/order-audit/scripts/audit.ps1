@@ -50,6 +50,8 @@ if (Test-Path $specPath) {
     throw "Profile not found: $Profile (looked in $script:ProfileDir)"
 }
 if (-not $OrderPattern) { $OrderPattern = $custProfile.orderPattern }
+# 只有调用方显式传了 -OrderPattern 才提醒「本次仅检查了哪些段」，否则默认口径会误导用户
+$OrderPatternExplicit = $PSBoundParameters.ContainsKey('OrderPattern')
 
 # 预编译客户词表：同义词 → 统一代码（不同公司的缩写最终归一成同一套字段）
 function Compile-PatternList($entries) {
@@ -142,15 +144,6 @@ function Get-FirstSheetName([string]$file) {
 }
 # ---------- 对照表：读取全部工作表（.xlsx 走 zip，.xls 走 COM） ----------
 function Norm-Hdr([string]$s) { ($s -replace '[\s《》（）()\[\]【】/／\\、,，.．:：\-_]', '').ToLowerInvariant() }
-function Get-HeaderRole([string]$cell, $cust, $inv, $comp) {
-    if (-not $cell) { return '' }
-    $n = Norm-Hdr $cell
-    if (-not $n) { return '' }
-    foreach ($k in $inv)  { if ($k) { $kk = Norm-Hdr $k; if ($kk -and $n -like "*$kk*") { return 'invoice' } } }
-    foreach ($k in $cust) { if ($k) { $kk = Norm-Hdr $k; if ($kk -and $n -like "*$kk*") { return 'customer' } } }
-    foreach ($k in $comp) { if ($k) { $kk = Norm-Hdr $k; if ($kk -and $n -like "*$kk*") { return 'company' } } }
-    return ''
-}
 # 表头匹配：返回该单元格命中的最佳角色 @{ Role; Idx; Exact }
 # 优先级：精确匹配(Norm-Hdr 相等) > 包含匹配；同优先级下关键词在词表中越靠前(Idx 越小)越优先；
 #   再平则按角色顺序 invoice < customer < company。
@@ -422,6 +415,9 @@ function Get-SheetQty($ws) {
     $qtyCols = @{}
     $subCols = @{}
     $hdrLabel = @{}   # 列号 → 表头度数（光度），用于把差异直接说成人话
+    $dualMode = $false; $hdrAdd = @{}          # 双光矩阵：列号 → ADD 值（+0.75 这类）
+    $cellQty = @{}; $cellLoc = @{}             # 双光矩阵：'BASE|ADD' → 片数 / 单元格位置
+    $baseRows = @{}; $addCols = @{}            # 双光矩阵：BASE → 行号，ADD → 列字母
 
     # 第一遍：找 header（≥3 个负度数）、SUB 行、数量标签
     for ($r = 1; $r -le $rows; $r++) {
@@ -433,12 +429,30 @@ function Get-SheetQty($ws) {
         }
         $joined = $cells -join '|'
         if (-not $matrixFound) {
-            $negDegs = @(); $degCols = @()
+            $negDegs = @(); $degCols = @(); $dualMarkCol = -1
             for ($c = 0; $c -lt $cells.Count; $c++) {
+                if ($cells[$c] -match '^(BASE\s*/\s*ADD|ADD\s*/\s*BASE|BASE\s*ADD|ADD\s*BASE)$') { $dualMarkCol = $c }
                 if ($cells[$c] -match '^-\d+(\.\d+)?$') { $negDegs += $c }
                 if ($cells[$c] -match '^-?\d+(\.\d+)?$') { $degCols += ($c + 1) }
             }
-            if ($negDegs.Count -ge 3) {
+            if ($dualMarkCol -ge 0 -and -not $matrixFound) {
+                # 双光（BASE/ADD）矩阵：列头是 ADD（+0.75 … +4.00），行头是 BASE（200/400/600/800）
+                # 老逻辑只认「≥3 个负度数」，这类表整张会被跳过，导致漏报，所以单独识别
+                $shiftCols = @()
+                for ($c = $dualMarkCol + 1; $c -lt $cells.Count; $c++) {
+                    if ($cells[$c] -match '^\+?\d+(\.\d+)?$') {
+                        $n = [double]$cells[$c]
+                        if ($n -gt 0.5 -and $n -lt 30) { $shiftCols += $c }
+                    }
+                }
+                if ($shiftCols.Count -ge 2) {
+                    $headerRow = $r; $matrixFound = $true; $dualMode = $true
+                    foreach ($c in $shiftCols) {
+                        $qtyCols[$c + 1] = $true; $hdrLabel[$c + 1] = $cells[$c]
+                        $hdrAdd[$c + 1] = ([double]$cells[$c]).ToString('0.00')
+                    }
+                }
+            } elseif ($negDegs.Count -ge 3 -and -not $matrixFound) {
                 $headerRow = $r; $matrixFound = $true
                 foreach ($c in $degCols) { $qtyCols[$c] = $true; $hdrLabel[$c] = $cells[$c - 1] }
             }
@@ -487,16 +501,35 @@ function Get-SheetQty($ws) {
             # 整行都是度数标签（-0.25, 1.00 等）→ 跳过
             $isDegOnly = @($nonEmpty | Where-Object { $_ -match '^-?\d+\.\d{2}$' }).Count -eq $nonEmpty.Count
             if ($isDegOnly) { continue }
+            $rowBase = $null
+            if ($dualMode) {
+                # 双光表：行头 BASE（200/400/600/800）才是有意义的行，其它行（跟单/备注）跳过
+                for ($c = 1; $c -le [Math]::Min(3, $cols); $c++) {
+                    $cv = "$($vals[$r,$c])".Trim()
+                    if ($cv -match '^(\d{2,3})(\.0+)?$') { $bn = [int]$Matches[1]; if ($bn -ge 50 -and $bn -le 1000) { $rowBase = $bn; break } }
+                }
+                if ($null -eq $rowBase) { continue }
+            }
             foreach ($c in $qtyCols.Keys) {
                 $v = $vals[$r,$c]
                 if ($null -eq $v -or "$v".Trim() -eq '') { continue }
                 if ("$v" -match '^\s*[+]?\d+(\.\d+)?\s*$') {
                     $n = [double]"$v"
                     if ($n -gt 0 -and $n -le 1000) {
-                        if (-not $matrixColSum.ContainsKey($c)) { $matrixColSum[$c] = 0; $matrixCells[$c] = @(); $matrixRows[$c] = @() }
-                        $matrixColSum[$c] += $n
-                        $matrixCells[$c] += "$(ColToLetter $c)$r=$n"
-                        $matrixRows[$c] += $r
+                        if ($dualMode) {
+                            $addV = if ($hdrAdd.ContainsKey($c)) { $hdrAdd[$c] } else { '' }
+                            $key = "$rowBase|$addV"
+                            if (-not $cellQty.ContainsKey($key)) { $cellQty[$key] = 0; $cellLoc[$key] = @() }
+                            $cellQty[$key] += $n
+                            $cellLoc[$key] += "$(ColToLetter $c)$r"
+                            if (-not $baseRows.ContainsKey("$rowBase")) { $baseRows["$rowBase"] = $r }
+                            if ($addV -and -not $addCols.ContainsKey($addV)) { $addCols[$addV] = ColToLetter $c }
+                        } else {
+                            if (-not $matrixColSum.ContainsKey($c)) { $matrixColSum[$c] = 0; $matrixCells[$c] = @(); $matrixRows[$c] = @() }
+                            $matrixColSum[$c] += $n
+                            $matrixCells[$c] += "$(ColToLetter $c)$r=$n"
+                            $matrixRows[$c] += $r
+                        }
                     }
                 } elseif ("$v" -match '\d') {
                     # 10.5 / -5 / 1,200 / 10pcs 这类无法当片数解析的值：不静默忽略
@@ -505,11 +538,13 @@ function Get-SheetQty($ws) {
             }
         }
     }
-    $matrixSum = if ($matrixFound -and $matrixColSum.Count) { ($matrixColSum.Values | Measure-Object -Sum).Sum } else { 0 }
+    $matrixSum = if ($dualMode -and $cellQty.Count) { ($cellQty.Values | Measure-Object -Sum).Sum }
+                 elseif ($matrixFound -and $matrixColSum.Count) { ($matrixColSum.Values | Measure-Object -Sum).Sum } else { 0 }
 
     # 逐列对比：表头度数范围内，每列 SUB 值 vs 矩阵求和（SUB 缺省按 0）
+    # 双光矩阵没有「每列小计」这一说，逐格比对放到跨文件阶段做（BASE×ADD 单元格 vs PO）
     $colMismatch = $false
-    if ($matrixFound -and $qtyCols.Count -and $subRow -gt 0) {
+    if (-not $dualMode -and $matrixFound -and $qtyCols.Count -and $subRow -gt 0) {
         foreach ($c in $qtyCols.Keys) {
             $ms = if ($matrixColSum.ContainsKey($c)) { $matrixColSum[$c] } else { 0 }
             $sv = if ($subCols.ContainsKey($c)) { $subCols[$c] } else { 0 }
@@ -575,6 +610,11 @@ function Get-SheetQty($ws) {
         Labels = $labelQtys
         BadCells = $badCells
         RowCapped = ($totalRows -gt 2000)
+        Dual = $dualMode
+        CellQty = $(if ($dualMode) { $cellQty } else { $null })
+        CellLoc = $(if ($dualMode) { $cellLoc } else { $null })
+        BaseRows = $(if ($dualMode) { $baseRows } else { $null })
+        AddCols = $(if ($dualMode) { $addCols } else { $null })
     }
 }
 
@@ -1273,6 +1313,7 @@ try {
         $poFileName = if ($poFiles.Count -gt 1) { (($poFiles | ForEach-Object { Split-Path $_ -Leaf }) -join ' + ') }
                       elseif ($poFiles.Count -eq 1) { Split-Path $poFiles[0] -Leaf } else { '' }
         $poQtyParts = @(); $poWarnings = @()
+        $poDvCells = @{}; $poDvLoc = ''
         $poKeysAll = New-Object System.Collections.Generic.List[string]
         if ($poFiles.Count) {
             $poProdPat = (@($custProfile.labels.productInPo) | ForEach-Object { [regex]::Escape($_) }) -join '|'
@@ -1372,6 +1413,57 @@ try {
                         }
                     }
                 }
+                # 双光（BASE/ADD）PO 矩阵：表头形如 ADD/Base | 202 | 402 | 602 | 802 | TOTAL，行头是 ADD（300 = +3.00）
+                # 这类表没有「Quantity:」标签，也不是逐行商品列表，必须按 BASE×ADD 逐格取数
+                for ($ri = 0; $ri -lt $mxAll.Count; $ri++) {
+                    $rowH = $mxAll[$ri]
+                    $markCol = -1
+                    for ($ci = 0; $ci -lt $rowH.Count; $ci++) {
+                        if ("$($rowH[$ci])".Trim() -match '^(ADD\s*/\s*BASE|BASE\s*/\s*ADD)$') { $markCol = $ci; break }
+                    }
+                    if ($markCol -lt 0) { continue }
+                    $baseCols = @()
+                    for ($ci = $markCol + 1; $ci -lt $rowH.Count; $ci++) {
+                        $hv = "$($rowH[$ci])".Trim()
+                        if ($hv -match '^\d{3}$') {
+                            $bv = [int]$hv
+                            # 202/402/602/802 是「带左右眼」的 BASE 编码，对应 200/400/600/800
+                            $baseV = if ($bv % 100 -eq 2) { $bv - 2 } else { $bv }
+                            $baseCols += [pscustomobject]@{ Col = $ci; Base = $baseV }
+                        }
+                    }
+                    if ($baseCols.Count -lt 2) { continue }
+                    $dvCells = @{}; $dvSum = 0
+                    for ($r2 = $ri + 1; $r2 -lt $mxAll.Count; $r2++) {
+                        $rowB = $mxAll[$r2]
+                        $av = if ($markCol -lt $rowB.Count) { "$($rowB[$markCol])".Trim() } else { '' }
+                        if ($av -match '^(TOT|TOTAL|合计|小计|总计)$') { break }
+                        if ($av -notmatch '^\d{2,4}$') { continue }
+                        $an = [int]$av
+                        if ($an -lt 25 -or $an -gt 1000) { continue }
+                        $addKey = ([double]$an / 100).ToString('0.00')
+                        $rowSum = 0
+                        foreach ($bc in $baseCols) {
+                            $qv = if ($bc.Col -lt $rowB.Count) { "$($rowB[$bc.Col])".Trim() } else { '' }
+                            $cn = Convert-Num $qv
+                            if ($null -ne $cn -and $cn -gt 0) {
+                                $k = "$($bc.Base)|$addKey"
+                                if (-not $dvCells.ContainsKey($k)) { $dvCells[$k] = 0 }
+                                $dvCells[$k] += $cn; $rowSum += $cn
+                            }
+                        }
+                    }
+                    if ($dvCells.Count) {
+                        foreach ($k in $dvCells.Keys) {
+                            if (-not $poDvCells.ContainsKey($k)) { $poDvCells[$k] = 0 }
+                            $poDvCells[$k] += $dvCells[$k]
+                        }
+                        $dvSum = ($dvCells.Values | Measure-Object -Sum).Sum
+                        if ($null -eq $fQty) { $fQty = $dvSum }
+                        if (-not $poDvLoc) { $poDvLoc = "$pfLeaf / $fSheet / 第 $($ri + 1) 行矩阵" }
+                        break
+                    }
+                }
                 if (-not $poProduct -and $fProd) { $poProduct = $fProd; $poProdRow = $fRow; $poProdCol = $fCol }
                 if (-not $orderDate -and $fDate) { $orderDate = $fDate }
                 if ($null -ne $fQty) { $poQtyParts += [pscustomobject]@{ File = $pfLeaf; Qty = $fQty } }
@@ -1390,6 +1482,8 @@ try {
         $mismatchBriefs = @()           # 一句话结论，用于摘要
         $sheetConflicts = @()           # 二维表同一 sheet 内品名格子互相冲突（如 C5 vs D5:H5）
         $qtyWarnings = @()              # 数量字段异常（多个数量标签不一致、矩阵有 10.5/-5/1,200 等无法当片数的值）
+        $auxSheets = @()                # 被识别为「每套数量」重复页而跳过的 sheet
+        $mergeDvCells = @{}; $dvSheetName = ''; $dvBaseRows = @{}; $dvAddCols = @{}; $dvLabel = $null
         if ($e.Merge) {
             $wb = Open-Wb $e.Merge
             try {
@@ -1397,28 +1491,29 @@ try {
                     $name = $ws.Name -replace '^#',''
                     $qty = $null; $prod = $null; $prodRow = 0; $prodCol = ''
                     $prodCells = @()
+                    $sMis = $false; $sDet = ''; $sLoc = ''; $sBriefs = @(); $sWarn = @()
                     if (-not $SkipMergeQty) {
                         $info = Get-SheetQty $ws
                         $qty = $info.Qty
                         if ($info.Mismatch) {
-                            $matrixLabelMismatch = $true
+                            $sMis = $true
                             if ($info.ColDiffs) {
-                                $mismatchDetails += "「$name」$($info.ColDiffs)"
-                                $mismatchLocs += "$name / $($info.ColDiffLocs)"
-                                $mismatchBriefs += @($info.ColDiffBriefs)
+                                $sDet = "「$name」$($info.ColDiffs)"
+                                $sLoc = "$name / $($info.ColDiffLocs)"
+                                $sBriefs = @($info.ColDiffBriefs)
                             } elseif ($info.SumDiffText) {
-                                $mismatchDetails += "「$name」$($info.SumDiffText)"
-                                $mismatchLocs += $name
-                                $mismatchBriefs += $info.SumDiffText
+                                $sDet = "「$name」$($info.SumDiffText)"
+                                $sLoc = $name
+                                $sBriefs = @($info.SumDiffText)
                             } else {
-                                $mismatchDetails += "「$name」小计与数量标签/明细合计不一致"
-                                $mismatchLocs += $name
-                                $mismatchBriefs += '小计与数量标签/明细合计不一致'
+                                $sDet = "「$name」小计与数量标签/明细合计不一致"
+                                $sLoc = $name
+                                $sBriefs = @('小计与数量标签/明细合计不一致')
                             }
                         }
-                        if ($info.LabelConflict) { $qtyWarnings += "$name 有多个数量标签（$(@($info.Labels) -join ' / ')）" }
-                        if ($info.BadCells.Count) { $qtyWarnings += "$name 矩阵有无法当片数解析的值：$(@($info.BadCells) -join '、')" }
-                        if ($info.RowCapped) { $qtyWarnings += "$name 数据超过 2000 行，仅核对前 2000 行" }
+                        if ($info.LabelConflict) { $sWarn += "$name 有多个数量标签（$(@($info.Labels) -join ' / ')）" }
+                        if ($info.BadCells.Count) { $sWarn += "$name 矩阵有无法当片数解析的值：$(@($info.BadCells) -join '、')" }
+                        if ($info.RowCapped) { $sWarn += "$name 数据超过 2000 行，仅核对前 2000 行" }
                         # 其他标签（直径/品名、发货日期、客户名称）仍从前 20 行找
                         $mx = @(Get-SheetMatrix $ws 20)
                         $mergeProdPat = (@($custProfile.labels.productInMerge) | ForEach-Object { [regex]::Escape($_) }) -join '|'
@@ -1471,13 +1566,43 @@ try {
                         }
                     }
                     if (-not $prod) { $prod = $name }
-                    $mergeSheets += [pscustomobject]@{ Name=$name; Product=$prod; Qty=$qty; ProdRow=$prodRow; ProdCol=$prodCol }
+                    # 同一订单的二维表常带一个「每套数量 / 套数」辅助 sheet（内容与小计 sheet 完全相同），
+                    # 直接累加会把数量翻倍：按「品名 + 数量都相同」或 sheet 名判定为辅助页，只取一次
+                    $aux = $false; $auxOf = ''
+                    if ($mergeSheets.Count -gt 0) {
+                        $dup = @($mergeSheets | Where-Object { -not $_.Aux -and $null -ne $_.Qty -and $null -ne $qty -and [math]::Abs($_.Qty - $qty) -lt 0.0001 -and "$($_.Product)".Trim() -eq "$prod".Trim() })
+                        if ($dup.Count) { $aux = $true; $auxOf = $dup[0].Name }
+                        elseif ($name -match '每套|套数|每套数量|(?i)^set$|(?i)\bset\b') { $aux = $true; $auxOf = @($mergeSheets | Where-Object { -not $_.Aux })[0].Name }
+                    }
+                    $mergeSheets += [pscustomobject]@{ Name=$name; Product=$prod; Qty=$qty; ProdRow=$prodRow; ProdCol=$prodCol; Aux=$aux; AuxOf=$auxOf }
+                    if ($aux) { $auxSheets += "$name（与「$auxOf」重复，已去重）" }
+                    # 辅助页（每套数量）的列差异不计入异常：它只是同一份数据的副本
+                    if (-not $aux -and -not $SkipMergeQty) {
+                        if ($sMis) {
+                            $matrixLabelMismatch = $true
+                            $mismatchDetails += $sDet
+                            $mismatchLocs += $sLoc
+                            $mismatchBriefs += $sBriefs
+                        }
+                        if ($sWarn) { $qtyWarnings += $sWarn }
+                    }
+                    # 双光矩阵：只累计非辅助 sheet 的格子，避免「每套数量」页把格子也翻倍
+                    if (-not $aux -and $info -and $info.Dual -and $info.CellQty) {
+                        foreach ($k in @($info.CellQty.Keys)) {
+                            if (-not $mergeDvCells.ContainsKey($k)) { $mergeDvCells[$k] = 0 }
+                            $mergeDvCells[$k] += $info.CellQty[$k]
+                        }
+                        if (-not $dvSheetName) { $dvSheetName = $name }
+                        if ($null -ne $info.Label) { $dvLabel = $info.Label }
+                        if ($info.BaseRows) { foreach ($k in @($info.BaseRows.Keys)) { if (-not $dvBaseRows.ContainsKey($k)) { $dvBaseRows[$k] = $info.BaseRows[$k] } } }
+                        if ($info.AddCols) { foreach ($k in @($info.AddCols.Keys)) { if (-not $dvAddCols.ContainsKey($k)) { $dvAddCols[$k] = $info.AddCols[$k] } } }
+                    }
                     $mergeNames += $prod
                 }
             } finally { $wb.Close($false) }
         }
-        # 多 sheet 二维表：各 sheet 数量求和；全空时保持 null，避免误判为 0
-        $qList = @($mergeSheets | Where-Object { $null -ne $_.Qty } | ForEach-Object { $_.Qty })
+        # 多 sheet 二维表：各 sheet 数量求和（辅助「每套数量」页已去重）；全空时保持 null，避免误判为 0
+        $qList = @($mergeSheets | Where-Object { -not $_.Aux -and $null -ne $_.Qty } | ForEach-Object { $_.Qty })
         $mergeQty = if ($qList.Count) { ($qList | Measure-Object -Sum).Sum } else { $null }
 
         # map names（PI 可能有多行商品，逐行映射）
@@ -1620,24 +1745,30 @@ try {
         # 二维表品名 vs 对照表映射：折射率/品类/膜层/材质码必须一致；直径按订单级集合并集比对
         $mapDias = @((SigPart $sigPo 4) -split '\+' | Where-Object { $_ })
         $mergeBad = @(); $mergeWeak = @()
+        # 辅助页（每套数量等）是主 sheet 的翻版，品名/冲突检查不重复计入
+        $auxNames = @($mergeSheets | Where-Object { $_.Aux } | ForEach-Object { $_.Name })
+        if ($auxNames.Count) {
+            $sheetConflicts = @($sheetConflicts | Where-Object { $auxNames -notcontains $_.Name })
+            $mergeSheetsActive = @($mergeSheets | Where-Object { -not $_.Aux })
+        } else { $mergeSheetsActive = @($mergeSheets) }
         if ($companyByPo) {
-            foreach ($ms in $mergeSheets) {
+            foreach ($ms in $mergeSheetsActive) {
                 $msig = ProductSig $ms.Product
                 if ((Sig4 $msig) -ne (Sig4 $sigPo)) { $mergeBad += $ms }
                 elseif ((SigPart $msig 4) -ne (SigPart $sigPo 4)) { $mergeWeak += $ms }
             }
             # 多 sheet 各自只写一个直径属正常；合起来必须与对照表映射一致（双向）
-            if (-not $mergeBad.Count -and $mergeSheets.Count) {
-                $union = @($mergeSheets | ForEach-Object { (SigPart (ProductSig $_.Product) 4) -split '\+' } | Where-Object { $_ } | Sort-Object -Unique)
+            if (-not $mergeBad.Count -and $mergeSheetsActive.Count) {
+                $union = @($mergeSheetsActive | ForEach-Object { (SigPart (ProductSig $_.Product) 4) -split '\+' } | Where-Object { $_ } | Sort-Object -Unique)
                 $mapSet = @($mapDias | Sort-Object -Unique)
                 if (($union -join '+') -ne ($mapSet -join '+')) {
                     $weakNames = @($mergeWeak | ForEach-Object { $_.Name })
-                    $mergeWeak += @($mergeSheets | Where-Object { $weakNames -notcontains $_.Name })
+                    $mergeWeak += @($mergeSheetsActive | Where-Object { $weakNames -notcontains $_.Name })
                 }
             }
             # 签名相同但原文剩余文字不同（如多了「高散」）→ 只作待甄别，不直接判改动
             $mapRes = ResidualText $companyByPo
-            foreach ($ms in $mergeSheets) {
+            foreach ($ms in $mergeSheetsActive) {
                 $msig = ProductSig $ms.Product
                 if ((Sig4 $msig) -eq (Sig4 $sigPo) -and (ResidualText $ms.Product) -ne $mapRes) { $mergeWeak += $ms }
             }
@@ -1765,17 +1896,37 @@ try {
             else { '无法核价' }
 
         $qtyVerdict = '一致'; $qtyNote = ''
+        $qtyItems = @(); $qtyEvidence = @(); $dvDiffs = @(); $qtyExtraCount = 0
         if ($poWarnings.Count) { $qtyNote += '；' + ($poWarnings -join '；') }
-        if ($matrixLabelMismatch) {
-            $qtyVerdict = '不一致'  # 内部不一致必须报警，不管外部数量是否相等
-            $qtyNote += '二维表内部数量对不上（小计未同步）：' + ($mismatchDetails -join '；')
+
+        # ---- 双光（BASE/ADD）矩阵逐格比对：二维表每格 vs PO 同格 ----
+        # 只比总数会让「BASE 600 挪到 BASE 400」这种错位互相抵消，所以必须逐格
+        if ($mergeDvCells.Count -and $poDvCells.Count) {
+            $dvKeys = @(@($mergeDvCells.Keys) + @($poDvCells.Keys) | Select-Object -Unique | Sort-Object)
+            foreach ($k in $dvKeys) {
+                $mp = "$k" -split '\|'
+                $bKey = $mp[0]; $aKey = $mp[1]
+                $mv = if ($mergeDvCells.ContainsKey($k)) { [double]$mergeDvCells[$k] } else { 0 }
+                $pv = if ($poDvCells.ContainsKey($k)) { [double]$poDvCells[$k] } else { 0 }
+                if ([math]::Abs($mv - $pv) -lt 0.0001) { continue }
+                $letter = if ($dvAddCols.ContainsKey($aKey)) { $dvAddCols[$aKey] } else { '' }
+                $rowN = if ($dvBaseRows.ContainsKey($bKey)) { $dvBaseRows[$bKey] } else { '' }
+                $cellRef = if ($letter -and $rowN) { "$letter$rowN" } else { '' }
+                $dvDiffs += [pscustomobject]@{ Base = $bKey; Add = $aKey; Merge = $mv; PO = $pv; Cell = $cellRef; Delta = [math]::Abs($pv - $mv) }
+            }
         }
+
         # 唯一的跨单据数量比对：二维表 vs 来源单据（有 PO 用 PO，没有则用 PI）
         # PI 数量不再与 PO/二维表互比，只用于发票内部算金额
         $sourceQty = if ($null -ne $poQty) { $poQty } elseif ($null -ne $piQty) { $piQty } else { $null }
         $sourceName = if ($null -ne $poQty) { 'PO' } else { 'PI' }
         if (-not $e.PO -and $e.PI) { $qtyNote += '；未找到 PO，数量改用 PI 比对（仅供参考）' }
         elseif (-not $e.PO -and -not $e.PI) { $qtyNote += '；PO 与 PI 均缺失，数量无法与来源单据交叉核对' }
+        $extDiff = $null
+        if (-not $poKeyMissed -and -not $poMulti -and $null -ne $mergeQty -and $null -ne $sourceQty) {
+            $extDiff = $sourceQty - $mergeQty
+            if ([math]::Abs($extDiff) -le 0.0001) { $extDiff = $null }
+        }
         if ($poKeyMissed) {
             $qtyVerdict = '无法核对'
             $qtyNote += "；PO 文件中未找到 Shipment/订单号 = $($poKeys[0]) 的行，数量无法按单核对"
@@ -1783,9 +1934,61 @@ try {
             $qtyVerdict = '无法核对'
             $keyPreview = (@($poKeys | Select-Object -First 5) -join '、') + $(if ($poKeys.Count -gt 5) { ' 等' } else { '' })
             $qtyNote += "；PO 文件含 $($poKeys.Count) 个订单/批次（$keyPreview），未按单拆分，数量不参与比对"
-        } elseif ($null -ne $mergeQty -and $null -ne $sourceQty -and [math]::Abs($mergeQty - $sourceQty) -gt 0.0001) {
-            $qtyVerdict = '不一致'
-            $qtyNote += "；来源${sourceName} $sourceQty ≠ 二维表 $mergeQty"
+        }
+        if (-not $poKeyMissed -and -not $poMulti) {
+            if ($matrixLabelMismatch) {
+                $qtyVerdict = '不一致'
+                $qtyNote += '；二维表内部数量对不上（小计未同步）：' + ($mismatchDetails -join '；')
+                $qtyEvidence += @($mismatchLocs)
+                foreach ($b in @($mismatchBriefs)) {
+                    if ($qtyItems.Count -lt 2) { $qtyItems += $b } else { $qtyExtraCount++ }
+                }
+            }
+            if ($dvDiffs.Count) {
+                $qtyVerdict = '不一致'
+                $qtyNote += "；双光矩阵逐格比对有 $($dvDiffs.Count) 格不一致"
+                foreach ($dd in ($dvDiffs | Sort-Object Delta -Descending)) {
+                    $dirTxt = if ($dd.PO -gt $dd.Merge) { "少 $($dd.Delta)" } elseif ($dd.PO -lt $dd.Merge) { "多 $($dd.Delta)" } else { '相等' }
+                    $one = "BASE$($dd.Base) ADD+$($dd.Add)：PO $($dd.PO)、二维表 $($dd.Merge)，$dirTxt" + $(if ($dd.Cell) { "（小计格 $($dd.Cell)）" } else { '（该格为空）' })
+                    if ($qtyItems.Count -lt 3) { $qtyItems += $one } else { $qtyExtraCount++ }
+                }
+                $qtyEvidence += @($dvDiffs | ForEach-Object {
+                    $pos = if ($_.Cell) { "二维表 $($_.Cell) 格" } else { '二维表该格为空' }
+                    "双光矩阵 BASE$($_.Base)/ADD+$($_.Add)（$pos）：PO $($_.PO)，二维表 $($_.Merge)，差 $($_.Delta)"
+                })
+            } elseif ($poDvCells.Count -and -not $mergeDvCells.Count) {
+                $qtyVerdict = '无法核对'
+                $qtyNote += '；PO 是双光 BASE/ADD 矩阵，但二维表未识别到逐格矩阵，数量只按合计比对'
+            } elseif ($null -ne $extDiff) {
+                $qtyVerdict = '不一致'
+                $qtyNote += "；来源${sourceName} $sourceQty ≠ 二维表 $mergeQty"
+                $dirTxt = if ($extDiff -gt 0) { "少 $([math]::Abs($extDiff))" } else { "多 $([math]::Abs($extDiff))" }
+                if ($qtyItems.Count -lt 3) { $qtyItems += "合计：来源${sourceName} $sourceQty、二维表 $mergeQty，$dirTxt" } else { $qtyExtraCount++ }
+                $qtyEvidence += "合计：来源${sourceName} $sourceQty 副，二维表 $mergeQty 副"
+            }
+        }
+
+        # ---- 三段式提示：一句话结论 / 最多 3 条差异 / 一行指引 ----
+        $qtyLead = ''; $qtyDetail = ''
+        if ($qtyVerdict -ne '一致') {
+            $leadParts = @()
+            if ($dvDiffs.Count) { $leadParts += "双光矩阵 $($dvDiffs.Count) 格差 $(($dvDiffs | Measure-Object -Property Delta -Sum).Sum) 副" }
+            if ($matrixLabelMismatch) { $leadParts += '内部小计与明细不等' }
+            if ($null -ne $extDiff -and -not $dvDiffs.Count) { $leadParts += "合计差 $([math]::Abs($extDiff)) 副" }
+            $qtyLead = if ($leadParts.Count) { '数量对不上：' + ($leadParts -join '、') }
+                       elseif ($qtyVerdict -eq '无法核对') { '数量未核对：来源单据无法按单取数' }
+                       else { '数量对不上' }
+            $numTxt = @()
+            # 按差额降序：用户先看差得最多的那格
+            $sorted = @($qtyItems | Sort-Object -Property @{ Expression = {
+                $m = [regex]::Match($_, '(?:差|少|多)\s*([\d.]+)')
+                if ($m.Success) { [double]$m.Groups[1].Value } else { 0 }
+            }; Descending = $true })
+            for ($qi = 0; $qi -lt $sorted.Count; $qi++) { $numTxt += ('①②③'[$qi]) + ' ' + $sorted[$qi] }
+            if ($qtyExtraCount -gt 0) { $numTxt += "另 $qtyExtraCount 处见 Excel「证据明细」页" }
+            $guide = if ($qtyItems.Count) { "请核对上方 $($qtyItems.Count) 处，改完告诉我重跑。" } else { '请核对来源单据与二维表数量，改完告诉我重跑。' }
+            $qtyDetail = ($qtyLead + '。' + ($numTxt -join '；') + '。' + $guide)
+            if ($qtyDetail.Length -gt 300) { $qtyDetail = $qtyDetail.Substring(0, 297) + '…' }
         }
 
         if (-not $e.PI -and -not $piExempt -and $mappingAvailable) { $nameNote += '；无 PI 发票，发票侧品名未核对' }
@@ -1803,6 +2006,8 @@ try {
             NameVerdict=$nameVerdict; NameNote=$nameNote.Trim('；'); NameLoc=$nameLoc; NameEvidence=$nameEvidence
             NameStatus=$(if ($nameVerdict -eq '已映射') { '—' } elseif ($nameVerdict -eq '未核对') { '未核对' } else { '待人工确认' })
             QtyVerdict=$qtyVerdict; QtyNote=$qtyNote.Trim('；')
+            QtyLead=$qtyLead; QtyEvidence=($qtyEvidence -join '；')
+            AuxSheets=($auxSheets -join '；')
             PriceVerdict=$priceVerdict; PriceNote=$priceNote.Trim('；')
             PIFile=$(if ($e.PI) { Split-Path $e.PI -Leaf } else { '' })
         }
@@ -1880,25 +2085,24 @@ try {
             if ($qtyVerdict -eq '一致') { $qtyVerdict = '待确认' }
             $qtyNote += '；' + ($qtyWarnings -join '；')
         }
+        if ($qtyWarnings.Count -and -not $qtyLead) {
+            $qtyLead = '数量字段有异常值'
+            $qtyDetail = (@($qtyWarnings | Select-Object -First 3) -join '；')
+            if ($qtyDetail.Length -gt 200) { $qtyDetail = $qtyDetail.Substring(0, 197) + '…' }
+            $qtyDetail = $qtyLead + '。' + $qtyDetail + '。请核对表格里的数量写法，改完告诉我重跑。'
+        }
         if ($qtyVerdict -ne '一致') {
-            $qtyLoc = ''; $qtySuggest = ''
-            if ($matrixLabelMismatch) {
-                $qtySummary = if ($mismatchBriefs.Count) {
-                    $s = "二维表 $($mismatchBriefs[0])"
-                    if ($mismatchBriefs.Count -gt 1) { $s += "；另有 $($mismatchBriefs.Count - 1) 处列差异，见明细" }
-                    $s
-                } else { '二维表内部数量对不上' }
-                $mergeFileName = if ($e.Merge) { Split-Path $e.Merge -Leaf } else { '' }
-                $qtyLoc = (@($mergeFileName) + @($mismatchLocs) | Where-Object { $_ }) -join ' / '
-                $qtySuggest = '待人工确认：按上面位置核对「明细片数合计」与「小计」哪个对，把不一致的一边改过来后重新跑一遍'
-            } elseif ($qtyWarnings.Count) { $qtySummary = '数量字段有异常值' }
-            elseif ($qtyVerdict -eq '无法核对') { $qtySummary = 'PO 为多单共用文件，数量未拆分核对' }
-            elseif ($null -ne $mergeQty -and $null -ne $sourceQty) { $qtySummary = "二维表 $mergeQty ≠ 来源${sourceName} $sourceQty" }
-            else { $qtySummary = '二维表与来源单据数量不一致' }
-            if (-not $qtySuggest) { $qtySuggest = '待人工确认：核对二维表与来源单据数量，修正后重新跑一遍' }
-            $issues += [pscustomobject]@{ Order=$o; Type='数量'; Summary=$qtySummary; Detail=$qtyNote.Trim('；')
+            $mergeFileName = if ($e.Merge) { Split-Path $e.Merge -Leaf } else { '' }
+            # 具体位置只放「文件 + 最多 3 个格子」，完整格子清单进 Excel 证据页
+            $qtyLocRefs = @($qtyEvidence | Where-Object { $_ } | Select-Object -First 3)
+            $qtyLoc = (@($mergeFileName) + $qtyLocRefs | Where-Object { $_ }) -join ' / '
+            $qtySummary = if ($qtyLead) { $qtyLead } elseif ($qtyVerdict -eq '无法核对') { '数量未核对：来源单据无法按单取数' } else { '数量对不上' }
+            $qtySuggest = '待人工确认：按上面列出的格子核对哪个数是对的，改完后重新跑一遍'
+            $qtyIssueDetail = if ($qtyDetail) { $qtyDetail } else { $qtyNote.Trim('；') }
+            if ($qtyIssueDetail.Length -gt 300) { $qtyIssueDetail = $qtyIssueDetail.Substring(0, 297) + '…' }
+            $issues += [pscustomobject]@{ Order=$o; Type='数量'; Summary=$qtySummary; Detail=$qtyIssueDetail
                 Location=$qtyLoc
-                File=$(if ($e.Merge) { Split-Path $e.Merge -Leaf } else { '' }); Sheet=''; Row=$null
+                File=$mergeFileName; Sheet=''; Row=$null
                 Status='待人工确认'; Suggest=$qtySuggest }
         }
         # 本单本来就没有 PI → 价格是「未核对」，不是异常，不生成 价格 异常
@@ -1922,7 +2126,7 @@ try {
 
     # ---------- 运行指纹：每次运行都必须重新计算，用于证明"本次结果对应这批文件的当前内容" ----------
     # WorkBuddy 等 agent 不允许复用历史 memory / 旧 JSON / 旧报告；汇报时必须带上 RunId
-    $scriptVersion = '2026-11-24.7'
+    $scriptVersion = '2026-11-24.8'
     $inputHashes = foreach ($f in ($files | Sort-Object FullName)) {
         try {
             [pscustomobject]@{
@@ -1946,6 +2150,7 @@ try {
     # ---------- 文件基准（首次建立，之后每次比对） ----------
     $baselinePath = if ($Baseline) { $Baseline } else { Join-Path (Split-Path $Out -Parent) 'audit_baseline.json' }
     $baselineNote = ''; $baselineCreated = $false
+    $newFileList = New-Object System.Collections.Generic.List[string]
     $baseMap = @{}
     if ((Test-Path $baselinePath) -and -not $AcceptBaseline) {
         try {
@@ -1971,13 +2176,14 @@ try {
             }
             foreach ($name in $curMap.Keys) {
                 if (-not $baseMap.ContainsKey($name)) {
-                    $issues += [pscustomobject]@{ Order=$(if ($orderByName[$name]) { $orderByName[$name] } else { '' }); Type='文件变动'; Summary='新增文件'
-                        Detail="本次出现基准里没有的文件「$name」"; Location=$name
-                        File=$name; Sheet=''; Row=$null; Status='待人工确认'
-                        Suggest='待人工确认：确认新增文件是否属本批订单；确认后用 -AcceptBaseline 更新基准' }
+                    # 新增文件多为业务新下的单，不算「文件被改动」；只记一条说明，避免 40+ 条噪声淹没真问题
+                    if (-not $newFileList.Contains($name)) { $newFileList.Add($name) }
                 }
             }
             $baselineNote = "已与基准比对（$($baseMap.Count) 个文件）"
+            if ($newFileList.Count) {
+                $baselineNote += "；另有 $($newFileList.Count) 个新增文件（未在基准内，不计异常），清单见「证据明细」页"
+            }
         } catch {
             $baselineNote = "基准文件读取失败，已跳过文件变动检查：$($_.Exception.Message)"
         }
@@ -2040,6 +2246,9 @@ try {
             Profile=$custProfile.name; Client=$custProfile.displayName; ReportTitle=$custProfile.report.title
             InputCount=$inputHashes.Count; InputHashes=$inputHashes
             OrderPattern=$OrderPattern
+            OrderPatternNote=$(if ($OrderPatternExplicit) { "本次仅检查文件名匹配「$OrderPattern」的订单段，其余文件未纳入核对" } else { '' })
+            NewFilesNote=$(if ($newFileList.Count) { "另有 $($newFileList.Count) 个新增文件（未在基准内，不计异常），清单见「证据明细」页" } else { '' })
+            NewFileList=@($newFileList)
             Customers=(($results | ForEach-Object { $_.Customer } | Where-Object { $_ } | Sort-Object -Unique) -join ' / ')
             OrderCount=$results.Count; TotalAmount=[math]::Round($total,2)
             P1Count=$p1.Count; P2Count=$p2.Count
@@ -2100,75 +2309,31 @@ try {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("# $($custProfile.report.title)")
     [void]$sb.AppendLine('')
-    [void]$sb.AppendLine("检查时间：$($data.Meta.GeneratedAt)")
+    [void]$sb.AppendLine("检查时间 $($data.Meta.GeneratedAt) ｜ 版本 $scriptVersion ｜ RunId $runId")
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('## 结论')
     $conc = "共检查 $($results.Count) 单：$okCount 单没问题"
-    if ($badOrdersOnly.Count) { $conc += "，**$($badOrdersOnly.Count) 单需要你处理**" }
+    if ($badOrdersOnly.Count) { $conc += "，$($badOrdersOnly.Count) 单需要你处理" }
     if ($pendingOnly.Count) { $conc += "，$($pendingOnly.Count) 单待甄别" }
     [void]$sb.AppendLine("$conc。")
+    if ($OrderPatternExplicit) { [void]$sb.AppendLine("注意：本次只检查文件名匹配「$OrderPattern」的订单段，其余文件未纳入核对。") }
     [void]$sb.AppendLine('')
-
+    [void]$sb.AppendLine('## 需要你处理')
     if ($badOrdersOnly.Count) {
-        [void]$sb.AppendLine("## 需要你处理（$($badOrdersOnly.Count) 单）")
-        [void]$sb.AppendLine('')
-        [void]$sb.AppendLine('| 订单号 | 问题 | 一句话结论 |')
-        [void]$sb.AppendLine('|---|---|---|')
         foreach ($g in ($issues | Group-Object Order)) {
-            foreach ($x in $g.Group) {
-                $one = if ($x.Summary) { $x.Summary } else { ("$($x.Detail)" -split '：')[0] }
-                $one = $one -replace '\|', '\|'
-                [void]$sb.AppendLine("| $($g.Name) | $(& $shortType $x.Type) | $one |")
-            }
+            $titles = @($g.Group | ForEach-Object { $st = & $shortType $_.Type; if (-not $_.Summary) { $st } elseif ("$($_.Summary)" -like "$st*") { "$($_.Summary)" } else { "$st（$($_.Summary)）" } } | Select-Object -Unique)
+            [void]$sb.AppendLine("- $($g.Name)：$($titles -join '；')")
         }
-        [void]$sb.AppendLine('')
-        [void]$sb.AppendLine('## 问题明细')
-        [void]$sb.AppendLine('')
-        foreach ($g in ($issues | Group-Object Order)) {
-            $r = $resultByOrder[$g.Name]
-            [void]$sb.AppendLine("<details><summary><b>$($g.Name)</b>（$($g.Count) 条）</summary>")
-            [void]$sb.AppendLine('')
-            $n = 0
-            foreach ($x in $g.Group) {
-                $n++
-                $locText = (@($x.Location -split '；') | Where-Object { $_ } | ForEach-Object { & $fmtLoc $_ $x.Type $x.File }) -join "`n  "
-                [void]$sb.AppendLine("$n. **$(& $shortType $x.Type)**：$($x.Detail)")
-                [void]$sb.AppendLine("   位置：$locText")
-                [void]$sb.AppendLine("   需确认：$($x.Suggest -replace '^待人工确认：','')")
-                if ($x.Type -like '品名*' -and $r) {
-                    $four = @()
-                    if ($r.POProduct) { $four += "PO 原件「$($r.POProduct)」" }
-                    if ($r.CompanyByPo) { $four += "对照表映射「$($r.CompanyByPo)」" }
-                    if ($r.PIDesc) { $four += "发票品名「$($r.PIDesc)」" }
-                    if ($r.CompanyByPi) { $four += "发票映射「$($r.CompanyByPi)」" }
-                    if ($r.MergeNames) { $four += "二维表「$($r.MergeNames)」" }
-                    if ($four.Count) { [void]$sb.AppendLine("   四方对照：$($four -join '；')") }
-                }
-                [void]$sb.AppendLine('')
-            }
-            [void]$sb.AppendLine('</details>')
-            [void]$sb.AppendLine('')
-        }
-    }
-
+    } else { [void]$sb.AppendLine('- 无') }
     if ($pendingOnly.Count) {
-        [void]$sb.AppendLine("## 待甄别（$($pendingOnly.Count) 单，不计入异常）")
-        [void]$sb.AppendLine('')
-        [void]$sb.AppendLine('| 订单号 | 现象 | 建议 |')
-        [void]$sb.AppendLine('|---|---|---|')
-        foreach ($p in ($pending | Where-Object { $pendingOnly -contains $_.Order })) {
-            $pt = ("$($p.Detail)") -replace '\|', '\|'
-            [void]$sb.AppendLine("| $($p.Order) | $pt | $($p.Suggest) |")
-        }
-        [void]$sb.AppendLine('')
+        $pendNames = @($pending | Where-Object { $pendingOnly -contains $_.Order } | ForEach-Object { $_.Order } | Select-Object -Unique)
+        [void]$sb.AppendLine("- 待甄别（不计入异常）：$($pendNames -join '、')")
     }
-
-    if ($badOrdersOnly.Count) {
-        [void]$sb.AppendLine('## 请你反馈')
-        [void]$sb.AppendLine('请逐条确认上面的问题：如果是单据写错，修正后告诉我，我会重新跑一遍；如果是数据本身没问题，也请回复说明原因。')
-        [void]$sb.AppendLine('')
-    }
-    [void]$sb.AppendLine("（文件基准：$baselineNote；RunId：$runId；脚本版本 $scriptVersion）")
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('## 请你反馈')
+    [void]$sb.AppendLine('上面每条如果是单据写错，改完告诉我重跑；如果数据本身没问题，回复说明即可。')
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine("明细见 Excel（综合汇报 / 异常清单 / 逐单结论 / 证据明细）。文件基准：$baselineNote")
 
     $summaryPath = Join-Path (Split-Path $Out -Parent) 'audit_summary.md'
     [System.IO.File]::WriteAllText($summaryPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
