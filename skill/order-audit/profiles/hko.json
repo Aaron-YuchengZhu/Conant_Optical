@@ -1,0 +1,8 @@
+{
+  "name": "hko",
+  "displayName": "订单三方核对",
+  "orderPattern": "[A-Za-z]{2,8}-[A-Za-z]{2,4}-\\d{5,9}",
+  "report": {
+    "title": "订单三方核对报告"
+  }
+}

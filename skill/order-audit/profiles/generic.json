@@ -1,0 +1,75 @@
+{
+  "name": "generic",
+  "displayName": "General",
+  "orderPattern": "[A-Za-z]{2,8}-[A-Za-z]{2,4}-\\d{5,9}",
+  "mapping": {
+    "fileKeywords": ["对照表", "价目", "报价", "客户信息汇总", "mapping", "price list", "catalog", "master list"],
+    "section1Headers": ["客户来单品名", "客户品名", "客户型号", "客户来单", "客户订单号缩写", "来单", "原单品名", "原品名", "产品英文名", "翻单系统品名", "DESCRIPTION", "DESCRIBTION", "SPECIFICATION", "Customer Product", "Customer Item", "Customer Description", "Product Name", "Item Description"],
+    "section2Headers": ["发票品名", "发票", "发票名称", "Invoice Product", "Invoice Description", "Invoice Item", "PI Description"],
+    "companyHeaders": ["780品名", "780名称", "公司品名", "公司名", "公司", "中文品名", "中文品种", "中文", "存货分类名称", "存货名称", "产品中文名", "产品名称", "品种", "订单品名", "内部品名", "Company Product", "Internal Product", "存货"],
+    "companyDataMarkers": ["￠", "￡", "基片", "模块", "平光", "球面", "双光", "渐长", "渐短", "白内障", "偏光"]
+  },
+  "roles": {
+    "PI": "^PI[-_ ]|\\bPI\\b|Invoice|发票|Proforma|\\bCI[-_ ]",
+    "Merge": "合并二维表|任务单|二维表|order sheet|job sheet|matrix",
+    "PO": "FOR|Purchase|^PO[-_ ]|采购订单|P/O|PEDIDO"
+  },
+  "contentSignals": {
+    "Merge": ["订单编号", "有度片任务单", "Job No", "Task No", "BASE/ADD"],
+    "PO": ["Product Type", "P/O Number", "Purchase Order"],
+    "PI": ["Invoice No", "Proforma", "Unit Price"]
+  },
+  "labels": {
+    "productInMerge": ["直径：", "直径:", "品名：", "品名:", "产品名称：", "产品名称:", "规格：", "规格:", "Product:"],
+    "productInPo": ["Product Type:", "Product Type：", "品名：", "品名:", "Item:", "Item：", "Description:"],
+    "quantity": ["Quantity:", "Quantity：", "Qty:", "Qty：", "数量：", "数量:"],
+    "orderDate": ["Order Date:", "Order Date：", "下单日期：", "订单日期："],
+    "deliveryDate": ["发货日期：", "发货日期:", "交货日期：", "交期：", "Delivery Date:"],
+    "customer": ["客户名称：", "客户名称:", "Customer:", "Customer："]
+  },
+  "product": {
+    "indexPattern": "1\\.\\d{1,3}",
+    "style": [
+      { "code": "双非基片", "patterns": ["双非"] },
+      { "code": "非球面基片", "patterns": ["非球面基片", "Aspheric\\s+Blank"] },
+      { "code": "球面基片", "patterns": ["球面基片", "Spherical\\s+Blank"] },
+      { "code": "非球面", "patterns": ["非球面", "Aspheric", "(?<![A-Za-z])AS(?![A-Za-z0-9])"] },
+      { "code": "球面模块", "patterns": ["球面模块"] },
+      { "code": "平顶双光", "patterns": ["平顶双光", "Flat-?Top"] },
+      { "code": "圆顶双光", "patterns": ["圆顶双光", "Round-?Top"] },
+      { "code": "双光", "patterns": ["双光", "Bifocal", "(?<![A-Za-z])BI(?![A-Za-z0-9])"] },
+      { "code": "渐进", "patterns": ["渐进", "Progressive", "(?<![A-Za-z])PR(?![A-Za-z0-9])"] },
+      { "code": "单光", "patterns": ["单光", "Single\\s*Vision", "(?<![A-Za-z])SV(?![A-Za-z0-9])"] },
+      { "code": "球面", "patterns": ["(?<!非)球面", "Spherical"] }
+    ],
+    "styleModifiers": [],
+    "coating": [
+      { "code": "PSH-HT", "patterns": ["PSH-HT"] },
+      { "code": "SH-HT", "patterns": ["(?<!P)SH-HT"] },
+      { "code": "HMC", "patterns": ["HMC"] },
+      { "code": "HCT", "patterns": ["HCT"] },
+      { "code": "PMC", "patterns": ["PMC"] },
+      { "code": "EMI", "patterns": ["EMI"] },
+      { "code": "ETC", "patterns": ["ETC"] },
+      { "code": "HC", "patterns": ["(?<![A-Za-z])HC(?![A-Za-z])", "加硬"] },
+      { "code": "UC", "patterns": ["(?<![A-Za-z])UC(?![A-Za-z])", "Uncoated", "未镀"] },
+      { "code": "AR", "patterns": ["(?<![A-Za-z])AR(?![A-Za-z])", "Anti-?Reflect"] },
+      { "code": "UV380", "patterns": ["UV380", "UV-?380", "UV3G"] },
+      { "code": "UV400", "patterns": ["UV400", "UV\\+\\+\\+?", "UV-?400"] },
+      { "code": "UV420", "patterns": ["UV420", "UV-?420"] },
+      { "code": "蓝光", "patterns": ["抗蓝光", "防蓝光", "Blue\\s*light", "HEV"] },
+      { "code": "变色", "patterns": ["photobrown", "photogray", "光致变色", "变棕", "变色", "Photochromic"] },
+      { "code": "染色", "patterns": ["Tintable", "染色", "TINT"] }
+    ],
+    "material": [
+      { "code": "MR{n}", "regex": "MR\\s*-?\\s*(\\d+)" },
+      { "code": "CR39", "patterns": ["CR\\s*-?\\s*39"] },
+      { "code": "PC", "patterns": ["(?<![A-Za-z])PC(?![A-Za-z])", "Polycarbonate"] }
+    ],
+    "diameterMarkers": ["￠", "Ø", "ø", "φ", "Φ", "⌀", "直径", "diam", "dia"],
+    "ignoreWords": ["Finished", "Semi-Finished", "Single", "Vision", "Lens", "Lenses", "镜片", "基片", "高散", "变棕", "模块", "双光", "单光", "Aspheric", "Spherical", "Bifocal", "Progressive", "MR", "CR", "PC", "UV", "SH", "HT", "HCT", "EMI", "PSH", "CSD", "￠", "mm", "MM", "+"]
+  },
+  "report": {
+    "title": "订单三方核对报告"
+  }
+}
