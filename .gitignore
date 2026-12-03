@@ -1,40 +1,20 @@
-# 订单数据源与业务原始文件（一律不入库）
-*.xls
-*.xlsx
-*.csv
-*.pdf
-*.doc
-*.docx
-*.xlsb
-*.xlsm
-*.zip
+# 真实订单数据与客户信息（永不入库）
+初版测试/
+泛化测试集/
+反馈测试/
+运行结果/
+共享对照表/
+.batch/
+.workbuddy/
+**/客户信息汇总*.xlsx
+**/U8*.xlsx
+**/*CONANT*.xls
+**/PI-*.xlsx
 
-# 核对结果与运行产物
-audit_results.json
-audit_summary.md
-audit_baseline.json
-audit_runs.log
-r.json
-index.json
-manifest.json
-manifest-all.json
-log.txt
-*.xlsx
-
-# 调试与临时文件
-dbg*.ps1
-probe*.ps1
-probe*.txt
+# Office 临时锁文件
 ~$*
-*.tmp
-*.bak
 
-# 工作过程文档：任务书 / 交接 / 诊断 / A-B 对比 / 改动清单（传给 agent 的材料，一律不入库）
-docs/
-
-# 编辑器 / 系统
-.vscode/
-.idea/
+# 系统文件
 Thumbs.db
-Desktop.ini
+desktop.ini
 .DS_Store

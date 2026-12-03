@@ -2,12 +2,12 @@
 
 ## 1. 端到端流程
 
-1. 拿到一个目录（一批订单）：三类单据 + 对照表；文件不统一就先写 `manifest.json`。
-2. `audit.ps1 -Root … [-Manifest …] [-Mapping …] [-U8Mapping … -CustomerCode …] -Out r.json`
+1. 选择路线：`run-audit.ps1 -Mode legacy|standard|compare`。老路线需要目录 + 三类单据；标准表路线需要已填写标准表 D 页 + PI；compare 同时跑两条路线并生成对照摘要。
+2. 老路线执行 `audit.ps1 -Root … [-Manifest …] [-Mapping …] [-U8Mapping … -CustomerCode …] -Out r.json`
    → 产出 `r.json`（结论/问题/文件/映射）+ 同目录 `audit_summary.md` + `audit_runs.log`；首次生成 `audit_baseline.json`。
-3. `build-report.ps1 -Data r.json -Out 核对报告.xlsx` → 4 个 worksheet。
+3. 老路线执行 `build-report.ps1 -Data r.json -Out 核对报告.xlsx` → 1 个 worksheet（核对报告：开头运行情况 + 问题清单，按业务员核对流程分组，长文本换行自适应）；标准表路线执行 `standard-audit.ps1` → JSON + Markdown。
 4. 把 summary 三段式 + 报告交给业务；业务反馈后改单再重跑，报新的 RunId。
-5. 批量：`.batch\run-batch.ps1`（逐单 r.json + index.json）；大批回归/对比：`run-all.ps1`、`compare-ab.ps1`、`compare-regress.ps1`、`build-summary.ps1`、`gen-index.ps1`。
+5. 工作区批量：`.batch\run-batch.ps1`（逐单 r.json + index.json）；一键现场重跑：`run-all.ps1`；HKO 回归：`compare-regress.ps1`。这些是运维脚本，不随 skill 包发布。
 
 ## 2. 识别顺序（不假设客户码/文件名/行列位置）
 

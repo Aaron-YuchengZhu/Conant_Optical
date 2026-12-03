@@ -1,5 +1,6 @@
-# 把 audit.ps1 产出的 results.json 渲染成 4 个工作表的核对报告（不依赖 Excel COM）
-# 页面：综合汇报 / 异常清单 / 逐单结论 / 证据明细
+# 把 audit.ps1 产出的 r.json 渲染成 1 页核对报告（不依赖 Excel COM）
+# 页面：核对报告。开头运行情况（跑了多少单/有问题多少单/信息需复核多少单），下面问题清单。
+# 问题按业务员核对流程：先直径归类 → 再看光度正负 → 再二维表填位 → 数量金额。
 param(
     [Parameter(Mandatory = $true)][string]$Data,
     [Parameter(Mandatory = $true)][string]$Out
@@ -20,250 +21,267 @@ function ColLetter([int]$n) {
     while ($n -gt 0) { $m = ($n - 1) % 26; $s = [char](65 + $m) + $s; $n = [int](($n - $m - 1) / 26) }
     $s
 }
-function Num($v) { if ($null -eq $v -or "$v" -eq '') { return $null }; $v }
-function ShortType([string]$t) {
-    switch ($t) {
-        '品名复核' { '品名对不上' }
-        '二维表品名' { '二维表品名被改' }
-        '品名' { '品名对不上' }
-        '品名未核对' { '缺品名对照表' }
-        '数量' { '数量对不上' }
-        '价格' { '发票金额对不上' }
-        '文件变动' { '文件被改动' }
-        '文件缺失' { '缺少单据' }
-        '单据重复' { '单据重复' }
-        '基准表被改动' { '对照表被改动' }
-        default { $t }
+function F2($v) { if ($null -eq $v -or "$v" -eq '') { return '—' }; return ([math]::Round([double]$v, 2)).ToString('0.00') }
+
+# ---- 把 issue 归到业务员核对流程的某一环节 ----
+function FlowOf($x) {
+    $t = "$($x.Type)"; $det = "$($x.Detail)"; $sum = "$($x.Summary)"
+    if ($t -eq '光度镜像区放反' -or $t -eq '光度列符号异常' -or $t -eq '小计与明细光度错位') { return '② 光度正负' }
+    if ($t -eq '二维表品名' -or $t -eq '品名复核' -or $t -eq '品名') {
+        if ($det -match '直径' -or $sum -match '直径') { return '① 直径归类' }
+        return '品名'
     }
-}
-function ActionFor([string]$type) {
-    switch -Wildcard ($type) {
-        '文件缺失' { '补缺失单据后重跑' }
-        '品名复核' { '确认对照表/PO/发票/二维表哪一处写错，改完重跑' }
-        '二维表品名' { '确认二维表同 sheet 品名是否被改，确认后重跑' }
-        '品名' { '确认品名写法或补对照表后重跑' }
-        '品名未核对' { '补品名对照表或 U8 客户码后重跑' }
-        '数量' { '按上面列的格子核对哪个数对，改完整理后重跑' }
-        '价格' { '核对发票行金额与总额，改票后重跑' }
-        '文件变动' { '确认改动是否预期（内容变了才报）' }
-        '基准表被改动' { '对照表被改，本次品名结论不可信，请确认' }
-        '单据重复' { '确认用哪一张发票' }
-        default { '请人工确认' }
+    if ($t -eq '数量') {
+        if ($det -match '小计与明细不等|双光矩阵|小计') { return '③ 二维表填位' }
+        return '④ 数量金额'
     }
+    if ($t -eq '价格') { return '④ 数量金额' }
+    if ($t -eq '文件缺失' -or $t -eq '品名未核对') { return '⑤ 需补充再跑' }
+    return '⑥ 其他'
 }
+
+# ---- 从 issue 原文抽出「应为 / 实际」两个数 ----
+function ShouldActual($x) {
+    $det = "$($x.Detail)"; $sum = "$($x.Summary)"; $t = "$($x.Type)"
+    # 光度镜像放反：已明确给出应填位置
+    if ($t -eq '光度镜像区放反') {
+        if ($det -match '有\s*([\d.]+)\s*片（([^）]+)），应填\s*(\S+)') {
+            return @("按 PO 光度符号应填 $($Matches[3])", "实填 $($Matches[2])（$($Matches[1]) 片）")
+        }
+        return @('按 PO 光度符号填到正确一侧', $det)
+    }
+    # 小计与明细不等：明细合计是业务员实际填的数，应以此为准
+    if ($det -match '小计\s*([\d.]+)、明细合计\s*([\d.]+)') {
+        return @("小计应为 $($Matches[2])（明细合计）", "实为 $($Matches[1])（差 $([math]::Abs([double]$Matches[2]-[double]$Matches[1]))）")
+    }
+    # 数量标签 vs 明细合计
+    if ($det -match '数量标签\s*([\d.]+)\s*/\s*明细合计\s*([\d.]+)') {
+        return @("合计应为 $($Matches[2])（明细合计）", "实为 $($Matches[1])（数量标签）")
+    }
+    # 来源 PO vs 二维表合计
+    if ($det -match '来源PO\s*([\d.]+)、二维表\s*([\d.]+)') {
+        return @("应为 $($Matches[1])（PO）", "实为 $($Matches[2])（二维表）")
+    }
+    # PI 金额：行合计是应付，票面总额是实开
+    if ($det -match '发票总额\s*([\d.]+)\s*≠\s*行合计\s*([\d.]+)') {
+        return @("应为 $(F2 $Matches[2])（行合计）", "实为 $(F2 $Matches[1])（票面总额）")
+    }
+    if ($det -match '票面\s*([\d.]+)') { return @("应为 $(F2 $Matches[1])（按行重算）", $det) }
+    # 直径/品名差异
+    if ($det -match '直径「([^」]+)」→「([^」]+)」') { return @("直径应为 $($Matches[1])", "实为 $($Matches[2])") }
+    if ($det -match '折射率「([^」]+)」→「([^」]+)」') { return @("折射率应为 $($Matches[1])", "实为 $($Matches[2])") }
+    if ($det -match '膜层「([^」]+)」→「([^」]+)」') { return @("膜层应为 $($Matches[1])", "实为 $($Matches[2])") }
+    # 品名四方不一致
+    if ($det -match '对照表映射「([^」]*)」') {
+        $should = $Matches[1]; $actual = ''; $src = ''
+        if ($det -match '二维表「([^」]*)」') { $actual = $Matches[1]; $src = '二维表' }
+        elseif ($det -match '发票「([^」]*)」') { $actual = $Matches[1]; $src = '发票' }
+        elseif ($det -match 'PO 原件「([^」]*)」') { $actual = $Matches[1]; $src = 'PO' }
+        if ($actual) { return @("应为「$should」（对照表）", "实为「$actual」（$src）") }
+    }
+    # 品名近似
+    if ($det -match '「([^」]+)」（[^）]*Invoice[^）]*）≈ 对照表.*第\s*(\d+)\s*行「([^」]+)」') {
+        return @("应为「$($Matches[3])」（对照表第 $($Matches[2]) 行）", "实为「$($Matches[1])」（发票）")
+    }
+    return @('—', $sum)
+}
+
+# ---- 位置：哪个表 / 哪个 sheet / 单元格，去掉冗余订单号与冗长文件名 ----
+function ShortLoc($x) {
+    $loc = "$($x.Location)"
+    if (-not $loc -or $loc -eq '—' -or $loc.Trim() -eq '/') {
+        if ($x.File) { return "$($x.File) / $($x.Sheet) / $($x.Row)" }
+        return '—'
+    }
+    $parts = @($loc -split '；')
+    $out = @()
+    foreach ($p in $parts) {
+        $p = $p.Trim()
+        if (-not $p) { continue }
+        # 先把整块文件名（含订单号）缩写，再清残留订单号——顺序反了会把 PI-MXZ-... 削成 PI-
+        $p = $p -replace '对照表《客户信息汇总（中英文对照）\.xlsx》', '对照表'
+        $p = $p -replace 'PI-MXZ-[A-Z]{1,4}-\d{6,7}\.xlsx', 'PI发票'
+        $p = $p -replace 'MXZ-[A-Z]{1,4}-\d{6,7}\s*FOR\s+[^/；]*?-CONANT(?:\s+(?:minus|plus))?\.xls', 'PO'
+        $p = $p -replace '合并二维表（780）\.xls', '合并二维表'
+        $p = $p -replace 'MXZ-[A-Z]{1,4}-\d{6,7}\s*', ''
+        $p = $p -replace '工作表「', 'sheet「'
+        $p = $p -replace '\s*→\s*', ' / '
+        $p = $p -replace '\s*/\s*', ' / '
+        $segs = @($p -split ' / ')
+        # 去掉相邻重复段（如 PO / PO / E5），再截断过长 sheet 名
+        $clean = @()
+        foreach ($s in $segs) {
+            $s = $s.Trim()
+            if (-not $s) { continue }
+            if ($clean.Count -and $clean[$clean.Count - 1] -eq $s) { continue }
+            $clean += $s
+        }
+        for ($i = 0; $i -lt $clean.Count; $i++) {
+            if ($clean[$i].Length -gt 26) { $clean[$i] = $clean[$i].Substring(0, 24) + '…' }
+        }
+        $out += ($clean -join ' / ')
+    }
+    return ($out -join "`n")
+}
+
+# ---- 显示宽度与行高（中文按 2 宽估算） ----
+function DispW([string]$s) {
+    $w = 0
+    foreach ($ch in $s.ToCharArray()) { if ([int][char]$ch -gt 255) { $w += 2 } else { $w += 1 } }
+    return $w
+}
+# 不再估算行高：Excel/WPS 打开时按 wrapText 自动撑开（不写 ht/customHeight 即可）。
+# 旧版写死 ht 会把行高锁住，内容再多也不换行——这正是「高度没自适应」的根因。
 
 $orders = @($d.Orders)
 $issues = @($d.Issues)
 $pending = @($d.Pending | Where-Object { $_ })
 $orderCount = $orders.Count
-$okName = @($orders | Where-Object { $_.NameVerdict -eq '已映射' }).Count
-$okQty = @($orders | Where-Object { $_.QtyVerdict -eq '一致' }).Count
-function PriceOk($o) { return ($o.PriceVerdict -in @('一致', '未核对')) }
-$okPrice = @($orders | Where-Object { PriceOk $_ }).Count
-$total = [math]::Round([double]$d.Meta.TotalAmount, 2)
-$custText = if ($d.Meta.Customers) { $d.Meta.Customers } else { '—' }
 
+# ---- 订单分桶（互斥）：有问题 > 需人工复核（含需补充） > 通过 ----
 $issuesByOrder = @{}
 foreach ($x in $issues) {
     if (-not $issuesByOrder.ContainsKey($x.Order)) { $issuesByOrder[$x.Order] = @() }
     $issuesByOrder[$x.Order] += $x
 }
-$badOrderList = @($issues | ForEach-Object { $_.Order } | Select-Object -Unique)
-$pendingOrderList = @($pending | ForEach-Object { $_.Order } | Select-Object -Unique)
-$pendingOnlyList = @($pendingOrderList | Where-Object { $badOrderList -notcontains $_ })
-$okOrderList = @($orders | Where-Object { $badOrderList -notcontains $_.Order -and $pendingOnlyList -notcontains $_.Order })
-
-# ---------------- 一、综合汇报 ----------------
-# 目标：≤26 行。一单一行的「需要你处理」，待确认项合并成一行，导航压成一行。
-$sumRows = @()
-$sumRows += ,@{ Cells = @('共 ' + $orderCount + ' 单：' + $okOrderList.Count + ' 单通过 / ' + $badOrderList.Count + ' 单需处理 / ' + $pendingOnlyList.Count + ' 单待甄别'); Level = 0 }
-$sumRows += ,@{ Cells = @("RunId：$($d.Meta.RunId)　版本 $($d.Meta.ScriptVersion)　生成 $($d.Meta.GeneratedAt)　输入 $($d.Meta.InputCount) 个文件　PI 合计 $total"); Level = 0 }
-$sumRows += ,@{ Cells = @("数据来源：$($d.Meta.Root)　｜　对照表：$($d.Meta.MappingFile)"); Level = 0 }
-$sumRows += ,@{ Cells = @("文件基准：$($d.Meta.BaselineNote)"); Level = 0 }
-if ($d.Meta.OrderPatternNote) { $sumRows += ,@{ Cells = @($d.Meta.OrderPatternNote); Level = 2 } }
-
-$sumRows += ,@{ Cells = @('一、需要你处理（' + $badOrderList.Count + ' 单）'); Level = 3 }
-$sumRows += ,@{ Cells = @('订单号', '问题', '一句话结论 / 你要做什么'); Level = 3 }
-foreach ($o in $badOrderList) {
-    $xs = @($issuesByOrder[$o])
-    $types = (@($xs | ForEach-Object { ShortType $_.Type }) | Select-Object -Unique) -join '、'
-    $first = $xs[0]
-    $one = if ($first.Summary) { $first.Summary } else { ("$($first.Detail)" -split '：')[0] }
-    $more = if ($xs.Count -gt 1) { "（另有 $($xs.Count - 1) 项，见异常清单）" } else { '' }
-    $sumRows += ,@{ Cells = @($o, $types, "$one$more → $(ActionFor $first.Type)"); Level = 1 }
-}
-
-$sumRows += ,@{ Cells = @('二、缺件 / 未核对'); Level = 3 }
-$missRows = @()
-foreach ($x in $issues) {
-    if ($x.Type -ne '文件缺失') { continue }
-    $missRows += ,@{ Cells = @($x.Order, $x.Summary, '补齐后重跑'); Level = 2 }
-}
+$hardTypes = @('数量', '价格', '光度镜像区放反', '光度列符号异常', '小计与明细光度错位', '二维表品名')
+$problemOrders = @(); $supplyOrders = @(); $reviewOrders = @()
 foreach ($o in $orders) {
-    if ($o.PriceVerdict -eq '未核对' -and $o.NameVerdict -ne '未核对') {
-        $missRows += ,@{ Cells = @($o.Order, '本单无 PI（业务确认，不计入缺失）', '价格未核对，数量/品名已照常核对'); Level = 2 }
+    $xs = @($issuesByOrder[$o.Order])
+    if (@($xs | Where-Object { $hardTypes -contains $_.Type }).Count) { $problemOrders += $o.Order; continue }
+    $whySupply = @()
+    if (@($xs | Where-Object { $_.Type -eq '文件缺失' }).Count) { $whySupply += '缺单据' }
+    if (@($xs | Where-Object { $_.Type -eq '品名未核对' }).Count) { $whySupply += '缺品名对照表' }
+    if ($o.PriceVerdict -eq '无法核价' -or ($o.PriceVerdict -eq '未核对' -and -not @($xs | Where-Object { $_.Type -eq '文件缺失' }).Count)) { $whySupply += '缺 PI / 票面缺 Total' }
+    if ($whySupply.Count) { $supplyOrders += $o.Order; continue }
+    $bits = @()
+    if ($o.NameVerdict -in @('近似映射', '不一致')) { $bits += "品名$($o.NameVerdict)" }
+    if (@($pending | Where-Object { $_.Order -eq $o.Order }).Count) { $bits += '待甄别' }
+    if (@($xs | Where-Object { $_.Type -in @('品名复核', '品名') }).Count) { $bits += '品名待确认' }
+    if ($bits.Count) { $reviewOrders += $o.Order }
+}
+$problemCount = @($problemOrders).Count
+$supplyCount = @($supplyOrders).Count
+$reviewCount = @($reviewOrders).Count + $supplyCount
+$reviewLabel = if ($supplyCount) { "需人工复核 $reviewCount 单（其中需补充再跑 $supplyCount 单）" } else { "需人工复核 $reviewCount 单" }
+
+# ================= 单页内容 =================
+# 上半部分只有两行信息（各占一行高），表头移到下方问题清单开头并冻结
+$headRows = @()
+$headRows += ,@{ Cells = @("运行情况：共 $orderCount 单　|　有问题 $problemCount 单　|　$reviewLabel"); Style = 13; FixedH = 22 }
+$headRows += ,@{ Cells = @('说明：需人工复核＝模糊映射/规则不一定对错/缺单据，需人工决断；确定错误计入「有问题」。'); Style = 5; FixedH = 20 }
+
+$dataRows = @()
+$flowList = @('① 直径归类','② 光度正负','③ 二维表填位','④ 数量金额','⑤ 需补充再跑','品名','⑥ 其他')
+foreach ($o in $orders) {
+    $xs = @($issuesByOrder[$o.Order])
+    if (-not $xs.Count) { continue }
+    $xs = @($xs | Sort-Object @{ Expression = { $f = FlowOf $_; $idx = [array]::IndexOf($flowList, $f); if ($idx -lt 0) { 99 } else { $idx } } })
+    foreach ($x in $xs) {
+        $sa = ShouldActual $x
+        $dataRows += ,@{ Cells = @($o.Order, (FlowOf $x), "$($x.Summary)", $sa[0], $sa[1], (ShortLoc $x)) }
     }
 }
-if (-not $missRows.Count) { $missRows += ,@{ Cells = @('（无）', '', ''); Level = 0 } }
-$sumRows += $missRows
-
-$sumRows += ,@{ Cells = @('三、请补充材料（不补无法核对）'); Level = 3 }
-$needRows = @()
-foreach ($o in $orders) {
-    if ($o.NameVerdict -eq '未核对') { $needRows += ,@{ Cells = @($o.Order, '缺品名对照表 / U8 客户码', '补对照表或补录 U8 后重跑'); Level = 2 } }
-}
-if (-not $needRows.Count) { $needRows += ,@{ Cells = @('（无）', '', ''); Level = 0 } }
-$sumRows += $needRows
-
-$sumRows += ,@{ Cells = @('四、请人工复核（有证据但需你确认）'); Level = 3 }
-$reviewBits = @()
-foreach ($o in $orders) {
-    if ($o.NameVerdict -in @('近似映射', '不一致')) { $reviewBits += "$($o.Order)（品名$($o.NameVerdict)）" }
-}
-foreach ($p in $pending) { $reviewBits += "$($p.Order)（待甄别）" }
-if ($reviewBits.Count) {
-    $sumRows += ,@{ Cells = @('共 ' + @($reviewBits | Select-Object -Unique).Count + ' 单', (@($reviewBits | Select-Object -Unique) -join '、'), '证据见「证据明细」；确认无误回「确认无误」，需改请说明'); Level = 2 }
-} else {
-    $sumRows += ,@{ Cells = @('（无）', '', ''); Level = 0 }
+if (-not $dataRows.Count) {
+    $dataRows += ,@{ Cells = @('（全部通过，无问题）', '', '', '', '', '') }
 }
 
-$sumRows += ,@{ Cells = @('五、明细在哪一页'); Level = 3 }
-$sumRows += ,@{ Cells = @('异常清单 / 逐单结论 / 证据明细', '每条问题一句话+位置+动作；每单三维度结论；判定依据', '待确认项确认后再对外开票，不要直接改数'); Level = 0 }
-# ---------------- 二、异常清单 ----------------
-$issueRows = @()
-foreach ($x in $issues) {
-    $issueRows += ,@{ Cells = @($x.Order, (ShortType $x.Type), $x.Summary, $x.Location, (ActionFor $x.Type)); Bad = $true }
-}
-
-# ---------------- 三、逐单结论 ----------------
-$verdictRows = @()
-foreach ($r in $orders) {
-    $priceTxt = if ($r.PriceVerdict -eq '未核对') { '未核对（本单无 PI）' } else { $r.PriceVerdict }
-    $note = @($r.NameNote, $r.QtyLead, $r.PriceNote) | Where-Object { $_ } | ForEach-Object { ("$_").Trim('；') }
-    $verdictRows += ,@{ Cells = @($r.Order, (Num $r.POQty), (Num $r.MergeQty), (Num $r.PIQty), $r.NameVerdict, $r.QtyVerdict, $priceTxt, ($note -join '；')); Bad = ($r.NameVerdict -ne '已映射' -or $r.QtyVerdict -ne '一致' -or -not (PriceOk $r)) }
-}
-
-# ---------------- 四、证据明细 ----------------
-$evRows = @()
-foreach ($r in $orders) {
-    # 品名：四方对照 + 判定 + 证据
-    $nameEv = @()
-    if ($r.POProduct) { $nameEv += "PO「$($r.POProduct)」" }
-    if ($r.CompanyByPo) { $nameEv += "对照表(PO侧)「$($r.CompanyByPo)」" }
-    if ($r.PIDesc) { $nameEv += "发票「$($r.PIDesc)」" }
-    if ($r.CompanyByPi) { $nameEv += "对照表(PI侧)「$($r.CompanyByPi)」" }
-    if ($r.MergeNames) { $nameEv += "二维表「$($r.MergeNames)」" }
-    $nameLine = "判定 $($r.NameVerdict)" + $(if ($r.NameLoc) { "；位置 $($r.NameLoc)" } else { '' }) + $(if ($nameEv.Count) { '；' + ($nameEv -join '；') } else { '' }) + $(if ($r.NameEvidence) { "；证据 $($r.NameEvidence)" } else { '' })
-    $evRows += ,@{ Cells = @($r.Order, '品名', $nameLine); Bad = ($r.NameVerdict -ne '已映射') }
-
-    # 数量：结论 + 逐格证据（完整清单都在这里）
-    $qtyLine = "判定 $($r.QtyVerdict)；来源 PO $(Num $r.POQty) / 二维表 $(Num $r.MergeQty) / PI $(Num $r.PIQty)" + $(if ($r.AuxSheets) { "；去重：$($r.AuxSheets)" } else { '' }) + $(if ($r.QtyEvidence) { "；证据：$($r.QtyEvidence)" } else { '' }) + $(if ($r.QtyNote) { "；说明：$($r.QtyNote)" } else { '' })
-    $evRows += ,@{ Cells = @($r.Order, '数量', $qtyLine); Bad = ($r.QtyVerdict -ne '一致') }
-
-    # 价格：行金额复算
-    $priceLine = if ($r.PriceVerdict -eq '未核对') { '本单无 PI，价格未核对' } else {
-        "判定 $($r.PriceVerdict)；行核对 $($r.LineCheck)；总额核对 $($r.TotalCheck)；各行金额合计 $(Num $r.PILineTotal) / 发票总额 $(Num $r.PIInvoiceTotal)；明细 $($r.PILines)" + $(if ($r.PriceNote) { "；说明：$($r.PriceNote)" } else { '' })
-    }
-    $evRows += ,@{ Cells = @($r.Order, '价格', $priceLine); Bad = (-not (PriceOk $r)) }
-}
-foreach ($f in @($d.Files)) {
-    $evRows += ,@{ Cells = @($f.Order, '文件', "$($f.Type)：$($f.File)（$($f.SizeKB) KB）"); Bad = $false }
-}
-foreach ($nf in @($d.Meta.NewFileList)) {
-    if ($nf) { $evRows += ,@{ Cells = @('（全局）', '文件', "新增（未在基准内，不计异常）：$nf"); Bad = $false } }
-}
+$sheet = @{ Name = '核对报告'; HeadRows = $headRows; Rows = $dataRows
+    Headers = @('订单号', '核对环节', '问题', '应为', '实际', '位置')
+    Widths = @(22, 15, 30, 38, 38, 52); ColStyles = @(5, 5, 5, 5, 5, 5) }
 
 # ---------------- 写 XLSX ----------------
-$sheets = @(
-    @{ Name = '综合汇报'; Rows = $sumRows; Widths = @(26, 44, 84); ColStyles = @(2, 2, 5); NoHeader = $true; Title = $(if ($d.Meta.ReportTitle) { $d.Meta.ReportTitle } else { '订单三方核对报告' }) + ' · 综合汇报' },
-    @{ Name = '异常清单'; Rows = $issueRows
-        Headers = @('订单号', '问题', '一句话结论', '具体位置', '你要做什么')
-        Widths = @(20, 16, 60, 62, 46); ColStyles = @(2, 2, 5, 5, 5); RowHeight = 52 },
-    @{ Name = '逐单结论'; Rows = $verdictRows
-        Headers = @('订单号', 'PO数量', '二维表合计', 'PI数量', '品名', '数量', '价格', '说明')
-        Widths = @(20, 10, 13, 10, 13, 13, 20, 80); ColStyles = @(2, 6, 6, 6, 2, 2, 2, 5); RowHeight = 46 },
-    @{ Name = '证据明细'; Rows = $evRows
-        Headers = @('订单号', '类别', '内容（结论 + 位置 + 证据）')
-        Widths = @(20, 10, 150); ColStyles = @(2, 2, 5); RowHeight = 60 }
-)
-
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('hko_rpt_' + [guid]::NewGuid().ToString('N'))
 foreach ($p in @('_rels', 'xl', 'xl\_rels', 'xl\worksheets')) { New-Item -ItemType Directory -Force -Path (Join-Path $tmp $p) | Out-Null }
 function Write-Xml([string]$path, [string]$text) { [System.IO.File]::WriteAllText($path, $text, $enc) }
 
-for ($si = 0; $si -lt $sheets.Count; $si++) {
-    $sh = $sheets[$si]
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
-    [void]$sb.Append('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">')
-    $freeze = if ($sh.NoHeader) { '' } else { '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>' }
-    [void]$sb.Append("<sheetViews><sheetView workbookViewId=""0"">$freeze</sheetView></sheetViews>")
-    [void]$sb.Append('<sheetFormatPr defaultRowHeight="18"/><cols>')
-    for ($c = 0; $c -lt $sh.Widths.Count; $c++) {
-        [void]$sb.Append("<col min=""$($c+1)"" max=""$($c+1)"" width=""$($sh.Widths[$c])"" customWidth=""1""/>")
-    }
-    [void]$sb.Append('</cols><sheetData>')
-    $rowNum = 0
-    if ($sh.Title) {
-        [void]$sb.Append('<row r="1" ht="34" customHeight="1"><c r="A1" s="8" t="inlineStr"><is><t>' + (Esc $sh.Title) + '</t></is></c></row>')
-        $rowNum = 1
-    }
-    if ($sh.Headers) {
-        $rowNum++
-        [void]$sb.Append("<row r=""$rowNum"" ht=""34"" customHeight=""1"">")
-        for ($c = 0; $c -lt $sh.Headers.Count; $c++) {
-            $ref = (ColLetter ($c + 1)) + $rowNum
-            [void]$sb.Append("<c r=""$ref"" s=""1"" t=""inlineStr""><is><t>" + (Esc $sh.Headers[$c]) + '</t></is></c>')
-        }
-        [void]$sb.Append('</row>')
-    }
-    $startData = $rowNum + 1
-    for ($r = 0; $r -lt $sh.Rows.Count; $r++) {
-        $row = $sh.Rows[$r]; $rn = $startData + $r; $vals = $row.Cells
-        $styleBase = @(); foreach ($s in $sh.ColStyles) { $styleBase += $s }
-        # Level：1=需处理(红) 2=待复核/缺件(黄) 3=节标题(绿)
-        if ($row.Level -eq 1) { $styleBase = @(9, 9, 10) }
-        elseif ($row.Level -eq 2) { $styleBase = @(14, 14, 14) }
-        elseif ($row.Level -eq 3) { $styleBase = @(13, 13, 13) }
-        elseif ($row.Bad) { for ($c = 0; $c -lt $styleBase.Count; $c++) { $styleBase[$c] = if ($styleBase[$c] -eq 5) { 10 } else { 9 } } }
-        $htAttr = if ($sh.RowHeight) { " ht=""$($sh.RowHeight)"" customHeight=""1""" } else { '' }
-        [void]$sb.Append("<row r=""$rn""$htAttr>")
-        for ($c = 0; $c -lt $vals.Count; $c++) {
-            $v = $vals[$c]; $st = if ($c -lt $styleBase.Count) { $styleBase[$c] } else { 2 }; $ref = (ColLetter ($c + 1)) + $rn
-            if ($null -eq $v -or "$v" -eq '') { [void]$sb.Append("<c r=""$ref"" s=""$st""/>"); continue }
-            if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                [void]$sb.Append("<c r=""$ref"" s=""$st""><v>$v</v></c>")
-            } else {
-                [void]$sb.Append("<c r=""$ref"" s=""$st"" t=""inlineStr""><is><t xml:space=""preserve"">" + (Esc ([string]$v)) + '</t></is></c>')
-            }
-        }
-        [void]$sb.Append('</row>')
-    }
-    $lastDataRow = $startData + $sh.Rows.Count - 1
-    [void]$sb.Append('</sheetData>')
-    if ($sh.Headers -and $sh.Rows.Count -gt 0) {
-        $lastCol = ColLetter $sh.Headers.Count
-        [void]$sb.Append("<autoFilter ref=""A1:$($lastCol)$($startData + $sh.Rows.Count - 1)""/>")
-    }
-    if ($sh.Title) { [void]$sb.Append('<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>') }
-    [void]$sb.Append('</worksheet>')
-    Write-Xml (Join-Path $tmp "xl\worksheets\sheet$($si+1).xml") $sb.ToString()
+$sh = $sheet
+$widths = $sh.Widths
+$lastCol = ColLetter $widths.Count
+$sb = New-Object System.Text.StringBuilder
+[void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+[void]$sb.Append('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">')
+# 表头行号：R1 标题 + 上半信息行 + 表头行
+$titleRow = 1
+$headerRow = $titleRow + $sh.HeadRows.Count + 1
+$startDataRow = $headerRow + 1
+# 冻结在表头处：滚动时上半信息滚走，表头留在顶部
+[void]$sb.Append("<sheetViews><sheetView workbookViewId=""0""><pane ySplit=""$headerRow"" topLeftCell=""A$startDataRow"" activePane=""bottomLeft"" state=""frozen""/></sheetView></sheetViews>")
+[void]$sb.Append('<sheetFormatPr defaultRowHeight="18"/><cols>')
+for ($c = 0; $c -lt $widths.Count; $c++) {
+    [void]$sb.Append("<col min=""$($c+1)"" max=""$($c+1)"" width=""$($widths[$c])"" customWidth=""1""/>")
+}
+[void]$sb.Append('</cols><sheetData>')
+
+$merges = @()
+$rowNum = 0
+# R1 标题
+$title = $(if ($d.Meta.ReportTitle) { $d.Meta.ReportTitle } else { '订单三方核对报告' })
+$rowNum++
+[void]$sb.Append("<row r=""1"" ht=""30"" customHeight=""1""><c r=""A1"" s=""8"" t=""inlineStr""><is><t>" + (Esc $title) + '</t></is></c></row>')
+$merges += 'A1:' + $lastCol + '1'
+
+# 上半部分信息行：固定单行高，字体统一黑色（样式 2），合并整行
+foreach ($hr in $sh.HeadRows) {
+    $rowNum++
+    $h = if ($hr.FixedH) { $hr.FixedH } else { 20 }
+    [void]$sb.Append("<row r=""$rowNum"" ht=""$h"" customHeight=""1"">")
+    $v = $hr.Cells[0]
+    $ref = 'A' + $rowNum
+    # 信息行统一黑色（样式 5：黑字、自动换行、顶端对齐）
+    [void]$sb.Append("<c r=""$ref"" s=""5"" t=""inlineStr""><is><t xml:space=""preserve"">" + (Esc ([string]$v)) + '</t></is></c>')
+    $merges += ('A' + $rowNum + ':' + $lastCol + $rowNum)
+    [void]$sb.Append('</row>')
 }
 
+# 表头行（紧贴问题清单上方）
+$rowNum++
+[void]$sb.Append("<row r=""$rowNum"" ht=""30"" customHeight=""1"">")
+for ($c = 0; $c -lt $sh.Headers.Count; $c++) {
+    $ref = (ColLetter ($c + 1)) + $rowNum
+    [void]$sb.Append("<c r=""$ref"" s=""1"" t=""inlineStr""><is><t>" + (Esc $sh.Headers[$c]) + '</t></is></c>')
+}
+[void]$sb.Append('</row>')
+
+# 问题清单数据行：行高按内容自适应
+foreach ($r in $sh.Rows) {
+    $rowNum++
+    $cells = $r.Cells
+    # 不写 ht/customHeight —— 行高交给 Excel/WPS 按 wrapText 内容自动撑开
+    [void]$sb.Append("<row r=""$rowNum"">")
+    for ($c = 0; $c -lt $cells.Count; $c++) {
+        $v = $cells[$c]; $cs = 5  # 所有数据统一黑色（样式 5）
+        $ref = (ColLetter ($c + 1)) + $rowNum
+        if ($null -eq $v -or "$v" -eq '') { [void]$sb.Append("<c r=""$ref"" s=""$cs""/>"); continue }
+        [void]$sb.Append("<c r=""$ref"" s=""$cs"" t=""inlineStr""><is><t xml:space=""preserve"">" + (Esc ([string]$v)) + '</t></is></c>')
+    }
+    [void]$sb.Append('</row>')
+}
+$lastDataRow = $rowNum
+[void]$sb.Append('</sheetData>')
+if ($lastDataRow -gt $headerRow) {
+    [void]$sb.Append("<autoFilter ref=""A$headerRow`:$lastCol$lastDataRow""/>")
+}
+if ($merges.Count) {
+    [void]$sb.Append("<mergeCells count=""$($merges.Count)"">")
+    foreach ($m in $merges) { [void]$sb.Append("<mergeCell ref=""$m""/>") }
+    [void]$sb.Append('</mergeCells>')
+}
+[void]$sb.Append('</worksheet>')
+Write-Xml (Join-Path $tmp 'xl\worksheets\sheet1.xml') $sb.ToString()
+
 $ct = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
-for ($si = 1; $si -le $sheets.Count; $si++) { $ct += "<Override PartName=""/xl/worksheets/sheet$si.xml"" ContentType=""application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml""/>" }
-$ct += '</Types>'
+$ct += '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
 Write-Xml (Join-Path $tmp '[Content_Types].xml') $ct
 Write-Xml (Join-Path $tmp '_rels\.rels') '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
 
 $wb = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
-for ($si = 0; $si -lt $sheets.Count; $si++) { $wb += "<sheet name=""$(Esc $sheets[$si].Name)"" sheetId=""$($si+1)"" r:id=""rId$($si+1)""/>" }
-$wb += '</sheets></workbook>'
+$wb += "<sheet name=""$(Esc $sheet.Name)"" sheetId=""1"" r:id=""rId1""/></sheets></workbook>"
 Write-Xml (Join-Path $tmp 'xl\workbook.xml') $wb
 
 $rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-for ($si = 1; $si -le $sheets.Count; $si++) { $rels += "<Relationship Id=""rId$si"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"" Target=""worksheets/sheet$si.xml""/>" }
-$rels += "<Relationship Id=""rId$($sheets.Count+1)"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"" Target=""styles.xml""/></Relationships>"
+$rels += '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+$rels += '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'
 Write-Xml (Join-Path $tmp 'xl\_rels\workbook.xml.rels') $rels
 
 $styles = @'
@@ -289,8 +307,8 @@ $styles = @'
 <xf numFmtId="0" fontId="3" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>
 <xf numFmtId="165" fontId="3" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
 <xf numFmtId="0" fontId="3" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
-<xf numFmtId="0" fontId="0" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
-<xf numFmtId="0" fontId="0" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="6" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="7" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
 <xf numFmtId="0" fontId="3" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
 </cellXfs>
 </styleSheet>
@@ -304,4 +322,3 @@ if (Test-Path $Out) { Remove-Item $Out -Force }
 Remove-Item $tmp -Recurse -Force
 
 Write-Output "Saved: $Out"
-Write-Output "Sheets=$($sheets.Count) Orders=$orderCount Issues=$($issues.Count) Files=$(@($d.Files).Count) Total=$total"

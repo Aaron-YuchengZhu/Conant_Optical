@@ -14,6 +14,7 @@ param(
     [string]$Baseline,
     [switch]$AcceptBaseline,
     [switch]$AcceptMappingBaseline,
+    [switch]$StrictPowerLayout,
     [string]$MapDiag                # 诊断：把每单的品名匹配证据（含候选/签名/相似度）写成 JSON，供人工复核
 )
 $ErrorActionPreference = 'Stop'
@@ -49,6 +50,7 @@ if (Test-Path $specPath) {
 } elseif ($Profile -ne 'hko') {
     throw "Profile not found: $Profile (looked in $script:ProfileDir)"
 }
+$script:ActiveProfileName = if ($spec -and $spec.name) { [string]$spec.name } elseif ($Profile -eq 'hko') { 'hko' } else { [string]$Profile }
 if (-not $OrderPattern) { $OrderPattern = $custProfile.orderPattern }
 # 只有调用方显式传了 -OrderPattern 才提醒「本次仅检查了哪些段」，否则默认口径会误导用户
 $OrderPatternExplicit = $PSBoundParameters.ContainsKey('OrderPattern')
@@ -401,11 +403,44 @@ function Get-AfterAnyLabelCol([object[]]$row, [string[]]$labels) {
     }
     $null
 }
+# 从 PO 的 SPH/CYL 矩阵推极性：minus（全≤0）/ plus（全≥0）/ mixed（混合）/ unknown（无矩阵）
+# 业务规则（2026-12 文档 bug-misplaced-qty-K23-K29.md）：PO 是唯一真相源，符号取自 PO，
+# 不要相信二维表镜像表头两侧都印负号；minus 片数应填镜像矩阵左臂，plus 填右臂。
+function Get-PoPolarity($mx) {
+    $markerR = -1; $markerC = -1
+    if ($null -eq $mx) { return 'unknown' }
+    for ($r = 0; $r -lt $mx.Count -and $markerR -lt 0; $r++) {
+        if ($null -eq $mx[$r]) { continue }
+        for ($c = 0; $c -lt $mx[$r].Count; $c++) {
+            if ("$($mx[$r][$c])".Trim() -match '^(SPH|CYL)\s*/\s*(SPH|CYL)$') { $markerR = $r; $markerC = $c; break }
+        }
+    }
+    if ($markerR -lt 0) { return 'unknown' }
+    $sph = @(); $cyl = @()
+    # 行头（marker 所在列往下）与列头（marker 所在行往右）
+    for ($r = $markerR + 1; $r -lt $mx.Count; $r++) {
+        if ($null -eq $mx[$r] -or $markerC -ge $mx[$r].Count) { continue }
+        $v = "$($mx[$r][$markerC])".Trim()
+        if ($v -match '^[+-]?\d+(\.\d+)?$') { $sph += [double]$v }
+    }
+    for ($c = $markerC + 1; $c -lt $mx[$markerR].Count; $c++) {
+        $v = "$($mx[$markerR][$c])".Trim()
+        if ($v -match '^[+-]?\d+(\.\d+)?$') { $cyl += [double]$v }
+    }
+    $nonZero = @((@($sph) + @($cyl)) | Where-Object { [math]::Abs($_) -gt 0.0001 })
+    if (-not $nonZero.Count) { return 'unknown' }
+    $hasNeg = @($nonZero | Where-Object { $_ -lt 0 }).Count -gt 0
+    $hasPos = @($nonZero | Where-Object { $_ -gt 0 }).Count -gt 0
+    if ($hasNeg -and -not $hasPos) { return 'minus' }
+    if ($hasPos -and -not $hasNeg) { return 'plus' }
+    return 'mixed'
+}
+
 # 从有度片任务单 sheet 取真实片数：SUB/小计行 + 数量标签 + 矩阵逐列求和 三重校验
 # 关键：矩阵扫描只统计 SUB 行里有正整数的那些列（避免把 SPH 值、备注等非片数数字加进去）
 function Get-SheetQty($ws) {
     $ur = $ws.UsedRange; $totalRows = $ur.Rows.Count; $rows = [Math]::Min($totalRows, 2000); $cols = $ur.Columns.Count
-    if ($rows -lt 1 -or $cols -lt 1) { return [pscustomobject]@{ Matrix = $null; Label = $null; Sub = $null; Qty = $null; Mismatch = $false; ColDiffs=''; LabelConflict=$false; BadCells=@(); RowCapped=$false } }
+    if ($rows -lt 1 -or $cols -lt 1) { return [pscustomobject]@{ Matrix = $null; Label = $null; Sub = $null; Qty = $null; Mismatch = $false; ColDiffs=''; LabelConflict=$false; BadCells=@(); RowCapped=$false; PowerHeaderIssue=''; PowerHeaderLocation=''; PowerHeaderEvidence=''; SubtotalPowerIssue=''; SubtotalPowerLocation=''; SubtotalPowerEvidence=''; MirrorCenter=0; MirrorLeftQty=0; MirrorRightQty=0; MirrorLeftCells=@(); MirrorRightCells=@() } }
     $vals = $ws.Range($ws.Cells.Item(1,1), $ws.Cells.Item($rows,$cols)).Value2
     $labelQtys = @(); $labelQty = $null; $subQty = $null
     $matrixFound = $false; $headerRow = -1; $subRow = -1
@@ -418,6 +453,8 @@ function Get-SheetQty($ws) {
     $dualMode = $false; $hdrAdd = @{}          # 双光矩阵：列号 → ADD 值（+0.75 这类）
     $cellQty = @{}; $cellLoc = @{}             # 双光矩阵：'BASE|ADD' → 片数 / 单元格位置
     $baseRows = @{}; $addCols = @{}            # 双光矩阵：BASE → 行号，ADD → 列字母
+    $powerHeaderIssue = ''; $powerHeaderLocation = ''; $powerHeaderEvidence = ''
+    $subtotalPowerIssue = ''; $subtotalPowerLocation = ''; $subtotalPowerEvidence = ''
 
     # 第一遍：找 header（≥3 个负度数）、SUB 行、数量标签
     for ($r = 1; $r -le $rows; $r++) {
@@ -541,14 +578,170 @@ function Get-SheetQty($ws) {
     $matrixSum = if ($dualMode -and $cellQty.Count) { ($cellQty.Values | Measure-Object -Sum).Sum }
                  elseif ($matrixFound -and $matrixColSum.Count) { ($matrixColSum.Values | Measure-Object -Sum).Sum } else { 0 }
 
+    # 镜像矩阵检测：表头出现文本中心标记（如 (-/+)）时，左右两臂是同一组光度的镜像，
+    # 右臂不单独设小计，成对列应合并成一个光度桶后再和小计核对（业务 2026-12 反馈 2611620）。
+    # 只认表头文本标记，不依赖单元格颜色。sheet2 用 0.00 / SPH/CYL 单轴表头，不会被识别为镜像。
+    $mirrorCenterCol = -1
+    if ($matrixFound -and $headerRow -gt 0) {
+        for ($c = 1; $c -le $cols; $c++) {
+            $h = "$($vals[$headerRow,$c])".Trim()
+            if ($h -match '^\(\s*[-+]\s*/\s*[-+]\s*\)$') { $mirrorCenterCol = $c; break }
+        }
+    }
+    $mirrorPairs = @()
+    if ($mirrorCenterCol -gt 0) {
+        $leftCols  = @($qtyCols.Keys | Where-Object { [int]$_ -lt $mirrorCenterCol } | Sort-Object { [int]$_ })
+        $rightCols = @($qtyCols.Keys | Where-Object { [int]$_ -gt $mirrorCenterCol } | Sort-Object { [int]$_ } -Descending)
+        $nPairs = [Math]::Min($leftCols.Count, $rightCols.Count)
+        for ($i = 0; $i -lt $nPairs; $i++) {
+            $mirrorPairs += [pscustomobject]@{ Left = [int]$leftCols[$i]; Right = [int]$rightCols[$i] }
+        }
+    }
+    # 左右臂明细数量与单元格（只统计度数表头定义的矩阵列，天然排除矩阵外辅助数字格）
+    $mirrorLeftQty = 0; $mirrorRightQty = 0
+    $mirrorLeftCells = @(); $mirrorRightCells = @()
+    if ($mirrorCenterCol -gt 0) {
+        foreach ($c in $leftCols) {
+            if ($matrixColSum.ContainsKey($c)) { $mirrorLeftQty += [double]$matrixColSum[$c] }
+            foreach ($t in @($matrixCells[$c])) { $mirrorLeftCells += $t }
+        }
+        foreach ($c in $rightCols) {
+            if ($matrixColSum.ContainsKey($c)) { $mirrorRightQty += [double]$matrixColSum[$c] }
+            foreach ($t in @($matrixCells[$c])) {
+                $mirrorRightCells += [pscustomobject]@{ Col = [int]$c; Text = "$t" }
+            }
+        }
+    }
+
+    # 小计/明细跨列错位（仅在非镜像表上判定）：作为光度表头异常的强证据。
+    $subOnly = @(); $detailOnly = @(); $crossColumnShift = $false
+    if (-not $dualMode -and $mirrorCenterCol -le 0 -and $subRow -gt 0) {
+        foreach ($c in ($qtyCols.Keys | Sort-Object { [int]$_ })) {
+            $sv = if ($subCols.ContainsKey($c)) { [double]$subCols[$c] } else { 0 }
+            $ms = if ($matrixColSum.ContainsKey($c)) { [double]$matrixColSum[$c] } else { 0 }
+            if ($sv -gt 0 -and $ms -le 0.0001) { $subOnly += [int]$c }
+            elseif ($ms -gt 0 -and $sv -le 0.0001) { $detailOnly += [int]$c }
+        }
+        $crossColumnShift = [bool]($subOnly.Count -and $detailOnly.Count)
+    }
+
+    # 光度表头语义校验：标准矩阵应呈「负 → 0 → 正」连续梯度。
+    # 只做独立提示，不参与数量求和，也不自动改业务数据。
+    # 镜像矩阵（中心 (-/+) 标记）是合法的负片模板，左右两臂本就同为负，跳过符号梯度校验。
+    if (-not $dualMode -and $mirrorCenterCol -le 0 -and $matrixFound -and $qtyCols.Count -ge 4) {
+        $degCells = @()
+        foreach ($c in ($qtyCols.Keys | Sort-Object { [int]$_ })) {
+            $h = if ($hdrLabel.ContainsKey($c)) { "$($hdrLabel[$c])".Trim() } else { '' }
+            if ($h -match '^[+-]?\d+(\.\d+)?$') {
+                $degCells += [pscustomobject]@{ Col = [int]$c; Label = $h; Value = [double]$h }
+            }
+        }
+        if ($degCells.Count -ge 4) {
+            $reason = ''
+            $legacyMirrorSuppressed = $false
+            $zeroIndex = -1
+            for ($i = 0; $i -lt $degCells.Count; $i++) {
+                if ([math]::Abs($degCells[$i].Value) -lt 0.0001) { $zeroIndex = $i; break }
+            }
+            if ($zeroIndex -ge 0) {
+                $left = if ($zeroIndex -gt 0) { @($degCells[0..($zeroIndex - 1)]) } else { @() }
+                $right = if ($zeroIndex -lt ($degCells.Count - 1)) { @($degCells[($zeroIndex + 1)..($degCells.Count - 1)]) } else { @() }
+                if ($right.Count -ge 2 -and @($right | Where-Object { $_.Value -gt 0.0001 }).Count -eq 0) {
+                    $reason = "零值右侧应有正光度，当前 $($right.Count) 列均不是正数"
+                } elseif ($left.Count -ge 2 -and @($left | Where-Object { $_.Value -lt -0.0001 }).Count -eq 0) {
+                    $reason = "零值左侧应有负光度，当前 $($left.Count) 列均不是负数"
+                }
+                # HKO 历史模板把右半区保留为白色镜像列，左半区黄色列才是实际录入区；
+                # 若两侧颜色不同，说明仍是原模板结构，不应把镜像负号误报为改动。
+                if ($reason -and $script:ActiveProfileName -eq 'hko' -and -not $crossColumnShift) {
+                    try {
+                        $leftColor = if ($left.Count) { $ws.Cells.Item($headerRow, $left[0].Col).Interior.Color } else { $null }
+                        $rightColor = if ($right.Count) { $ws.Cells.Item($headerRow, $right[0].Col).Interior.Color } else { $null }
+                        if ($null -ne $leftColor -and $null -ne $rightColor -and $leftColor -ne $rightColor) {
+                            $reason = ''
+                            $legacyMirrorSuppressed = $true
+                        }
+                    } catch {}
+                }
+            }
+            if (-not $reason -and -not $legacyMirrorSuppressed) {
+                $runBefore = $null
+                for ($i = 1; $i -lt $degCells.Count; $i++) {
+                    if ($degCells[$i].Value -lt ($degCells[$i - 1].Value - 0.0001)) {
+                        $reason = "光度表头不是由负到正的连续梯度（$($degCells[$i - 1].Label) → $($degCells[$i].Label)）"
+                        break
+                    }
+                }
+            }
+            if (-not $reason) {
+                $negativeCount = @($degCells | Where-Object { $_.Value -lt -0.0001 }).Count
+                $positiveCount = @($degCells | Where-Object { $_.Value -gt 0.0001 }).Count
+                if ($zeroIndex -lt 0 -and $negativeCount -ge 2 -and $positiveCount -eq 0) {
+                    $absGroups = @($degCells | ForEach-Object { [math]::Abs($_.Value) } | Group-Object | Where-Object { $_.Count -gt 1 })
+                    if ($absGroups.Count -ge 2) { $reason = '两侧光度同向且存在成对重复档位，缺少 0 和正侧' }
+                }
+                if ($reason -and $script:ActiveProfileName -eq 'hko' -and -not $crossColumnShift) {
+                    try {
+                        $leftColor = $ws.Cells.Item($headerRow, $degCells[0].Col).Interior.Color
+                        $rightColor = $ws.Cells.Item($headerRow, $degCells[$degCells.Count - 1].Col).Interior.Color
+                        if ($null -ne $leftColor -and $null -ne $rightColor -and $leftColor -ne $rightColor) { $reason = '' }
+                    } catch {}
+                }
+            }
+            # HKO 历史模板存在白色空白镜像区和黄色实际录入区，仅凭双臂表头同向无法区分正常模板与挪位。
+            # 默认只在「小计/明细跨列错位」时升级为 issue；需要审计所有表头时显式传 -StrictPowerLayout。
+            if ($reason -and $script:ActiveProfileName -eq 'hko' -and -not $crossColumnShift -and -not $StrictPowerLayout) {
+                $reason = ''
+            }
+            if ($reason) {
+                $first = $degCells[0]; $last = $degCells[$degCells.Count - 1]
+                $cellsTxt = (@($degCells | ForEach-Object { "$(ColToLetter $_.Col)$headerRow=$($_.Label)" }) -join '、')
+                $powerHeaderIssue = "光度列符号异常：$reason"
+                $powerHeaderLocation = "$($ws.Name) / $(ColToLetter $first.Col)${headerRow}:$(ColToLetter $last.Col)${headerRow}"
+                $powerHeaderEvidence = $cellsTxt
+            }
+        }
+
+        # 小计列与明细列是否发生跨列挪位：同一列有“小计无明细”，另一列有“明细无小计”。
+        # 小计列与明细列是否发生跨列挪位：同一列有“小计无明细”，另一列有“明细无小计”。
+        if ($crossColumnShift) {
+                $subColsTxt = (@($subOnly | ForEach-Object { "$(ColToLetter $_)" })) -join '/'
+                $detailColsTxt = (@($detailOnly | ForEach-Object { "$(ColToLetter $_)" }) -join '/')
+                $subLabels = (@($subOnly | ForEach-Object {
+                    $h = if ($hdrLabel.ContainsKey($_)) { "$($hdrLabel[$_])".Trim() } else { '' }
+                    "$(ColToLetter $_)（$h）"
+                })) -join '、'
+                $detailLabels = (@($detailOnly | ForEach-Object {
+                    $h = if ($hdrLabel.ContainsKey($_)) { "$($hdrLabel[$_])".Trim() } else { '' }
+                    "$(ColToLetter $_)（$h）"
+                }) -join '、')
+                $subtotalPowerIssue = "小计与明细光度错位：小计有值但明细为空 $subColsTxt；明细有值但小计为空 $detailColsTxt"
+                $subtotalPowerLocation = "$($ws.Name) / 小计 $subColsTxt$subRow；明细 $detailColsTxt$($headerRow + 1):$([Math]::Max($headerRow + 1, $subRow - 1))"
+                $subtotalPowerEvidence = "小计列：$subLabels；明细列：$detailLabels"
+        }
+    }
+
     # 逐列对比：表头度数范围内，每列 SUB 值 vs 矩阵求和（SUB 缺省按 0）
     # 双光矩阵没有「每列小计」这一说，逐格比对放到跨文件阶段做（BASE×ADD 单元格 vs PO）
     $colMismatch = $false
     if (-not $dualMode -and $matrixFound -and $qtyCols.Count -and $subRow -gt 0) {
-        foreach ($c in $qtyCols.Keys) {
-            $ms = if ($matrixColSum.ContainsKey($c)) { $matrixColSum[$c] } else { 0 }
-            $sv = if ($subCols.ContainsKey($c)) { $subCols[$c] } else { 0 }
-            if ([math]::Abs($ms - $sv) -gt 0.0001) { $colMismatch = $true; break }
+        if ($mirrorCenterCol -gt 0 -and $mirrorPairs.Count) {
+            # 镜像表：成对列合并成一个光度桶——小计取成对列之和，明细也取成对列之和。
+            # 2611620：I（小计170/明细105）与 K（小计0/明细65）成对 → 桶 170 vs 170，一致。
+            foreach ($p in $mirrorPairs) {
+                $ms = 0; $sv = 0
+                foreach ($c in @($p.Left, $p.Right)) {
+                    $ms += if ($matrixColSum.ContainsKey($c)) { [double]$matrixColSum[$c] } else { 0 }
+                    $sv += if ($subCols.ContainsKey($c)) { [double]$subCols[$c] } else { 0 }
+                }
+                if ([math]::Abs($ms - $sv) -gt 0.0001) { $colMismatch = $true; break }
+            }
+        } else {
+            foreach ($c in $qtyCols.Keys) {
+                $ms = if ($matrixColSum.ContainsKey($c)) { $matrixColSum[$c] } else { 0 }
+                $sv = if ($subCols.ContainsKey($c)) { $subCols[$c] } else { 0 }
+                if ([math]::Abs($ms - $sv) -gt 0.0001) { $colMismatch = $true; break }
+            }
         }
     }
 
@@ -568,26 +761,52 @@ function Get-SheetQty($ws) {
     # 返回逐列差异供上层报告：明细说清"哪一列(光度) / 小计多少 / 明细多少 / 哪些格子 / 差多少"
     $colDiffs = @(); $colDiffLocs = @(); $colDiffBriefs = @()
     if ($colMismatch) {
-        foreach ($c in ($qtyCols.Keys | Sort-Object)) {
-            $ms = if ($matrixColSum.ContainsKey($c)) { $matrixColSum[$c] } else { 0 }
-            $sv = if ($subCols.ContainsKey($c)) { $subCols[$c] } else { 0 }
-            if ($ms -eq $sv) { continue }
-            $letter = ColToLetter $c
-            $hdr = if ($hdrLabel.ContainsKey($c)) { "$($hdrLabel[$c])".Trim() } else { '' }
-            $hdrTxt = if ($hdr) { "（光度 $hdr）" } else { '' }
-            $cellsAll = if ($matrixCells.ContainsKey($c)) { @($matrixCells[$c]) } else { @() }
-            $shown = @($cellsAll | Select-Object -First 8)
-            $cellsTxt = if (-not $shown.Count) { '明细格无片数' } else { ($shown -join '、') + $(if ($cellsAll.Count -gt 8) { " 等 $($cellsAll.Count) 格" } else { '' }) }
-            $rng = ''
-            if ($matrixRows.ContainsKey($c) -and @($matrixRows[$c]).Count) {
-                $rs = @($matrixRows[$c])
-                $rng = if ($rs[0] -eq $rs[$rs.Count - 1]) { "$letter$($rs[0])" } else { "$letter$($rs[0]):$letter$($rs[$rs.Count - 1])" }
+        if ($mirrorCenterCol -gt 0 -and $mirrorPairs.Count) {
+            # 镜像表按成对列报差异：把两侧光度相同的一对列当成同一桶
+            foreach ($p in $mirrorPairs) {
+                $ms = 0; $sv = 0
+                foreach ($c in @($p.Left, $p.Right)) {
+                    $ms += if ($matrixColSum.ContainsKey($c)) { [double]$matrixColSum[$c] } else { 0 }
+                    $sv += if ($subCols.ContainsKey($c)) { [double]$subCols[$c] } else { 0 }
+                }
+                if ([math]::Abs($ms - $sv) -le 0.0001) { continue }
+                $lc = ColToLetter $p.Left; $rc = ColToLetter $p.Right
+                $hdrL = if ($hdrLabel.ContainsKey($p.Left)) { "$($hdrLabel[$p.Left])".Trim() } else { '' }
+                $pairTxt = "$lc/$rc 列" + $(if ($hdrL) { "（光度 $hdrL 镜像对）" } else { "（镜像对）" })
+                $cellsTxt = @()
+                foreach ($c in @($p.Left, $p.Right)) {
+                    foreach ($t in @($matrixCells[$c])) { $cellsTxt += $t }
+                }
+                $shown = @($cellsTxt | Select-Object -First 8)
+                $cellsDesc = if (-not $shown.Count) { '明细格无片数' } else { ($shown -join '、') + $(if ($cellsTxt.Count -gt 8) { " 等 $($cellsTxt.Count) 格" } else { '' }) }
+                $d = $ms - $sv
+                $dir = if ($d -gt 0) { "明细多 $d" } else { "明细少 $([math]::Abs($d))" }
+                $colDiffs += "$pairTxt：小计 $sv，明细合计 $ms（$cellsDesc），$dir"
+                $colDiffLocs += "$pairTxt（小计主要在 $lc$subRow，明细 $lc/$rc 两臂）"
+                $colDiffBriefs += "$pairTxt，小计 $sv、明细合计 $ms，差 $([math]::Abs($d))"
             }
-            $d = $ms - $sv
-            $dir = if ($d -gt 0) { "明细多 $d" } else { "明细少 $([math]::Abs($d))" }
-            $colDiffs += "$letter 列$hdrTxt：小计 $letter$subRow 填 $sv，明细合计 $ms（$cellsTxt），$dir"
-            $colDiffLocs += "$letter 列$hdrTxt（小计格 $letter$subRow$(if ($rng) { "，明细 $rng" })）"
-            $colDiffBriefs += "$letter 列$hdrTxt，小计 $sv、明细合计 $ms，差 $([math]::Abs($d))"
+        } else {
+            foreach ($c in ($qtyCols.Keys | Sort-Object)) {
+                $ms = if ($matrixColSum.ContainsKey($c)) { $matrixColSum[$c] } else { 0 }
+                $sv = if ($subCols.ContainsKey($c)) { $subCols[$c] } else { 0 }
+                if ($ms -eq $sv) { continue }
+                $letter = ColToLetter $c
+                $hdr = if ($hdrLabel.ContainsKey($c)) { "$($hdrLabel[$c])".Trim() } else { '' }
+                $hdrTxt = if ($hdr) { "（光度 $hdr）" } else { '' }
+                $cellsAll = if ($matrixCells.ContainsKey($c)) { @($matrixCells[$c]) } else { @() }
+                $shown = @($cellsAll | Select-Object -First 8)
+                $cellsTxt = if (-not $shown.Count) { '明细格无片数' } else { ($shown -join '、') + $(if ($cellsAll.Count -gt 8) { " 等 $($cellsAll.Count) 格" } else { '' }) }
+                $rng = ''
+                if ($matrixRows.ContainsKey($c) -and @($matrixRows[$c]).Count) {
+                    $rs = @($matrixRows[$c])
+                    $rng = if ($rs[0] -eq $rs[$rs.Count - 1]) { "$letter$($rs[0])" } else { "$letter$($rs[0]):$letter$($rs[$rs.Count - 1])" }
+                }
+                $d = $ms - $sv
+                $dir = if ($d -gt 0) { "明细多 $d" } else { "明细少 $([math]::Abs($d))" }
+                $colDiffs += "$letter 列$hdrTxt：小计 $letter$subRow 填 $sv，明细合计 $ms（$cellsTxt），$dir"
+                $colDiffLocs += "$letter 列$hdrTxt（小计格 $letter$subRow$(if ($rng) { "，明细 $rng" })）"
+                $colDiffBriefs += "$letter 列$hdrTxt，小计 $sv、明细合计 $ms，差 $([math]::Abs($d))"
+            }
         }
     }
     # 合计层面的不一致（无逐列差异时）：把标签/小计/明细合计三个值都摆出来
@@ -615,6 +834,17 @@ function Get-SheetQty($ws) {
         CellLoc = $(if ($dualMode) { $cellLoc } else { $null })
         BaseRows = $(if ($dualMode) { $baseRows } else { $null })
         AddCols = $(if ($dualMode) { $addCols } else { $null })
+        PowerHeaderIssue = $powerHeaderIssue
+        PowerHeaderLocation = $powerHeaderLocation
+        PowerHeaderEvidence = $powerHeaderEvidence
+        SubtotalPowerIssue = $subtotalPowerIssue
+        SubtotalPowerLocation = $subtotalPowerLocation
+        SubtotalPowerEvidence = $subtotalPowerEvidence
+        MirrorCenter = $mirrorCenterCol
+        MirrorLeftQty = $mirrorLeftQty
+        MirrorRightQty = $mirrorRightQty
+        MirrorLeftCells = $mirrorLeftCells
+        MirrorRightCells = $mirrorRightCells
     }
 }
 
@@ -1145,7 +1375,7 @@ try {
 
     # 读 PI：走 Excel COM，确保公式（行金额、总计）已重算；整块 Value2 读取，避免逐格往返
     function Read-PiSheet([string]$path) {
-        $out = [pscustomobject]@{ Date = ''; Sheet = ''; DescCol = 'A'; Lines = @(); TotalQty = $null; TotalAmount = $null }
+        $out = [pscustomobject]@{ Date = ''; Sheet = ''; DescCol = 'A'; Lines = @(); Adjustments = @(); TotalQty = $null; TotalAmount = $null }
         $wb = Open-Wb $path
         try {
             $ws = $wb.Worksheets.Item(1)
@@ -1173,7 +1403,7 @@ try {
                 if ($hasD -and $hasQ -and $hasP -and -not $headerRow) { $headerRow = $r }
             }
             $out.DescCol = ColToLetter $descCol
-            $lines = @()
+            $lines = @(); $adjustments = @()
             for ($r = $headerRow + 1; $r -le $rows; $r++) {
                 $d = "$(Get-BulkValue $vals $r $descCol $scalar)".Trim()
                 $qv = Get-BulkValue $vals $r $qtyCol $scalar
@@ -1189,9 +1419,21 @@ try {
                 }
                 if ($d -and $null -ne $q -and $null -ne $p) {
                     $lines += [pscustomobject]@{ Desc = $d; Qty = [double]$q; Price = $p; Amount = $a; Calc = [math]::Round($q * $p, 2); Row = $r }
+                    continue
+                }
+                # 发票折扣/运费/税等调整行：没有数量与单价，但有具体金额。
+                # Total 行已在上方 break；这里只收非 Total 的调整行，金额直接作为权威值参与总额勾稽。
+                if ($d -and $null -eq $q -and $null -eq $p -and $null -ne $a) {
+                    $adjustments += [pscustomobject]@{
+                        Desc = $d
+                        Amount = [double]$a
+                        Row = $r
+                        Cell = "$(ColToLetter $amtCol)$r"
+                    }
                 }
             }
             $out.Lines = $lines
+            $out.Adjustments = $adjustments
             # MPG 等模板：Description 列放的是整段说明/订单号，真正品名在另一列的 Product / Item 表头下
             if ($lines.Count -ge 2) {
                 $uniq = @($lines | ForEach-Object { $_.Desc } | Select-Object -Unique)
@@ -1314,6 +1556,7 @@ try {
                       elseif ($poFiles.Count -eq 1) { Split-Path $poFiles[0] -Leaf } else { '' }
         $poQtyParts = @(); $poWarnings = @()
         $poDvCells = @{}; $poDvLoc = ''
+        $poPolarity = 'unknown'   # PO 光度极性：minus/plus/mixed/unknown，供镜像侧别校验
         $poKeysAll = New-Object System.Collections.Generic.List[string]
         if ($poFiles.Count) {
             $poProdPat = (@($custProfile.labels.productInPo) | ForEach-Object { [regex]::Escape($_) }) -join '|'
@@ -1336,6 +1579,9 @@ try {
                     } finally { $wb.Close($false) }
                 }
                 if (-not $poSheet) { $poSheet = $fSheet }
+                # PO 极性（只读一次，供镜像矩阵左右臂侧别校验）
+                $fp = Get-PoPolarity $mxAll
+                if ($fp -ne 'unknown') { $poPolarity = $fp }
                 $mx = @($mxAll | Select-Object -First 30)
                 # 标签式（Product Type: / Quantity: / Order Date:）
                 for ($ri = 0; $ri -lt $mx.Count; $ri++) {
@@ -1483,6 +1729,9 @@ try {
         $sheetConflicts = @()           # 二维表同一 sheet 内品名格子互相冲突（如 C5 vs D5:H5）
         $qtyWarnings = @()              # 数量字段异常（多个数量标签不一致、矩阵有 10.5/-5/1,200 等无法当片数的值）
         $auxSheets = @()                # 被识别为「每套数量」重复页而跳过的 sheet
+        $powerHeaderIssues = @(); $powerHeaderLocs = @(); $powerHeaderEvidences = @()
+        $subtotalPowerIssues = @(); $subtotalPowerLocs = @(); $subtotalPowerEvidences = @()
+        $mirrorSideIssues = @(); $mirrorSideLocs = @()   # 镜像矩阵左右臂放反（按 PO 极性判定）
         $mergeDvCells = @{}; $dvSheetName = ''; $dvBaseRows = @{}; $dvAddCols = @{}; $dvLabel = $null
         if ($e.Merge) {
             $wb = Open-Wb $e.Merge
@@ -1578,6 +1827,45 @@ try {
                     if ($aux) { $auxSheets += "$name（与「$auxOf」重复，已去重）" }
                     # 辅助页（每套数量）的列差异不计入异常：它只是同一份数据的副本
                     if (-not $aux -and -not $SkipMergeQty) {
+                        if ($info.PowerHeaderIssue) {
+                            $powerHeaderIssues += "$name：$($info.PowerHeaderIssue)"
+                            $powerHeaderLocs += $info.PowerHeaderLocation
+                            $powerHeaderEvidences += $info.PowerHeaderEvidence
+                        }
+                        if ($info.SubtotalPowerIssue) {
+                            $subtotalPowerIssues += "$name：$($info.SubtotalPowerIssue)"
+                            $subtotalPowerLocs += $info.SubtotalPowerLocation
+                            $subtotalPowerEvidences += $info.SubtotalPowerEvidence
+                        }
+                        # 镜像侧别校验：PO 极性决定片数应落在左臂(minus)还是右臂(plus)。
+                        # 只统计度数表头定义的矩阵列（Get-SheetQty 已按 qtyCols 过滤），排除矩阵外辅助格。
+                        if ($info.MirrorCenter -gt 0 -and ($poPolarity -eq 'minus' -or $poPolarity -eq 'plus')) {
+                            $badSide = if ($poPolarity -eq 'minus') { $info.MirrorRightQty } else { $info.MirrorLeftQty }
+                            $badCells = if ($poPolarity -eq 'minus') { @($info.MirrorRightCells) } else { @($info.MirrorLeftCells) }
+                            if ($badSide -gt 0.0001 -and $badCells.Count) {
+                                $cc = [int]$info.MirrorCenter
+                                $srcCols = @(); $dstCells = @(); $rowSet = @()
+                                foreach ($bc in $badCells) {
+                                    $mt = [regex]::Match($bc.Text, '^([A-Z]+)(\d+)=(\d+(?:\.\d+)?)')
+                                    if (-not $mt.Success) { continue }
+                                    $srcL = $mt.Groups[1].Value; $rw = $mt.Groups[2].Value
+                                    $srcNum = 0; for ($ci = 0; $ci -lt $srcL.Length; $ci++) { $srcNum = $srcNum * 26 + ([int][char]$srcL[$ci] - 64) }
+                                    $dstNum = 2 * $cc - $srcNum   # 以中心列为轴镜像
+                                    if ($dstNum -lt 1) { continue }
+                                    $dstL = ColToLetter $dstNum
+                                    $srcCols += "$srcL$rw"; $dstCells += "$dstL$rw"; $rowSet += $rw
+                                }
+                                if ($srcCols.Count) {
+                                    $srcL0 = ([regex]::Match($srcCols[0], '^([A-Z]+)')).Groups[1].Value
+                                    $dstL0 = ([regex]::Match($dstCells[0], '^([A-Z]+)')).Groups[1].Value
+                                    $srcRng = if ($rowSet.Count -gt 1) { "$srcL0$($rowSet[0]):$srcL0$($rowSet[-1])" } else { $srcCols[0] }
+                                    $dstRng = if ($rowSet.Count -gt 1) { "$dstL0$($rowSet[0]):$dstL0$($rowSet[-1])" } else { $dstCells[0] }
+                                    $sideTxt = if ($poPolarity -eq 'minus') { '右侧镜像区（负片应填左侧）' } else { '左侧镜像区（正片应填右侧）' }
+                                    $mirrorSideIssues += "光度镜像区放反：$sideTxt 有 $($badSide) 片（$srcRng），应填 $dstRng"
+                                    $mirrorSideLocs += "$name / $srcRng → $dstRng"
+                                }
+                            }
+                        }
                         if ($sMis) {
                             $matrixLabelMismatch = $true
                             $mismatchDetails += $sDet
@@ -1869,6 +2157,8 @@ try {
             }
         }
         $sumCalc = [math]::Round($sumCalc, 2)
+        $sumAdjustments = if (@($pi.Adjustments).Count) { [math]::Round((@($pi.Adjustments) | Measure-Object Amount -Sum).Sum, 2) } else { 0 }
+        $sumWithAdjustments = [math]::Round($sumCalc + $sumAdjustments, 2)
         $lineCheck = if (-not $piLines.Count) { '无法核价' } elseif ($lineErrors.Count) { '不一致' } else { '一致' }
         $totalCheck = '无法核价'; $priceNote = ''
         if ($piExempt) {
@@ -1882,8 +2172,12 @@ try {
         } elseif ($null -eq $pi.TotalAmount) {
             $priceNote = '发票缺少 Total 行，无法核对总额'
         } else {
-            if ([math]::Abs($pi.TotalAmount - $sumCalc) -le 0.005) { $totalCheck = '一致' }
-            else { $totalCheck = '不一致'; $priceNote += "发票总额 $($pi.TotalAmount) ≠ 各行合计 $sumCalc" }
+            if ([math]::Abs($pi.TotalAmount - $sumWithAdjustments) -le 0.02) { $totalCheck = '一致' }
+            else { $totalCheck = '不一致'; $priceNote += "发票总额 $($pi.TotalAmount) ≠ 行合计 $sumCalc + 调整 $sumAdjustments = $sumWithAdjustments" }
+            if ($sumAdjustments -ne 0) {
+                $adjText = (@($pi.Adjustments) | ForEach-Object { "$($_.Desc) $($_.Amount)（$($_.Cell)）" }) -join '；'
+                $priceNote += "；发票勾稽：行合计 $sumCalc + 调整 $sumAdjustments = $sumWithAdjustments；票面总额 $($pi.TotalAmount)；调整明细：$adjText"
+            }
             if ($null -ne $pi.TotalQty -and $null -ne $piQty -and [math]::Abs($pi.TotalQty - $piQty) -gt 0.0001) {
                 $totalCheck = '不一致'
                 $priceNote += "；发票总计数量 $($pi.TotalQty) ≠ 各行数量合计 $piQty"
@@ -1985,7 +2279,7 @@ try {
                 if ($m.Success) { [double]$m.Groups[1].Value } else { 0 }
             }; Descending = $true })
             for ($qi = 0; $qi -lt $sorted.Count; $qi++) { $numTxt += ('①②③'[$qi]) + ' ' + $sorted[$qi] }
-            if ($qtyExtraCount -gt 0) { $numTxt += "另 $qtyExtraCount 处见 Excel「证据明细」页" }
+            if ($qtyExtraCount -gt 0) { $numTxt += "另 $qtyExtraCount 处见 Excel「问题清单」页" }
             $guide = if ($qtyItems.Count) { "请核对上方 $($qtyItems.Count) 处，改完告诉我重跑。" } else { '请核对来源单据与二维表数量，改完告诉我重跑。' }
             $qtyDetail = ($qtyLead + '。' + ($numTxt -join '；') + '。' + $guide)
             if ($qtyDetail.Length -gt 300) { $qtyDetail = $qtyDetail.Substring(0, 297) + '…' }
@@ -1993,6 +2287,12 @@ try {
 
         if (-not $e.PI -and -not $piExempt -and $mappingAvailable) { $nameNote += '；无 PI 发票，发票侧品名未核对' }
 
+        $piAdjustmentsOut = @()
+        if ($pi.Adjustments) {
+            $piAdjustmentsOut = @($pi.Adjustments | ForEach-Object {
+                [pscustomobject]@{ Row=$_.Row; Cell=$_.Cell; Desc=$_.Desc; Amount=$_.Amount }
+            })
+        }
         $results += [pscustomobject]@{
             Order=$o; OrderDate=$orderDate; Delivery=$delivery; Customer=$e.Customer
             POProduct=$poProduct; POQty=$poQty; PIDesc=$piDesc; PIDate=$piDate
@@ -2001,6 +2301,7 @@ try {
             PIPrice=$piPrice; Pair=$pair; Piece=$piece
             PILines=(@($piLines | ForEach-Object { "$($_.Desc)|$($_.Qty)|$($_.Price)|$($_.Amount)" }) -join ' ; ')
             PILineCount=$piLines.Count; PILineTotal=$sumCalc; PIInvoiceTotal=$pi.TotalAmount
+            PIAdjustments=$piAdjustmentsOut
             LineCheck=$lineCheck; TotalCheck=$totalCheck
             PIAmount=$piAmount; PIQty=$piQty; MergeQty=$mergeQty
             NameVerdict=$nameVerdict; NameNote=$nameNote.Trim('；'); NameLoc=$nameLoc; NameEvidence=$nameEvidence
@@ -2008,6 +2309,9 @@ try {
             QtyVerdict=$qtyVerdict; QtyNote=$qtyNote.Trim('；')
             QtyLead=$qtyLead; QtyEvidence=($qtyEvidence -join '；')
             AuxSheets=($auxSheets -join '；')
+            PowerColumnIssue=($powerHeaderIssues -join '；'); PowerColumnLocation=($powerHeaderLocs -join '；'); PowerColumnEvidence=($powerHeaderEvidences -join '；')
+            SubtotalPowerIssue=($subtotalPowerIssues -join '；'); SubtotalPowerLocation=($subtotalPowerLocs -join '；'); SubtotalPowerEvidence=($subtotalPowerEvidences -join '；')
+            MirrorSideIssue=($mirrorSideIssues -join '；'); MirrorSideLocation=($mirrorSideLocs -join '；')
             PriceVerdict=$priceVerdict; PriceNote=$priceNote.Trim('；')
             PIFile=$(if ($e.PI) { Split-Path $e.PI -Leaf } else { '' })
         }
@@ -2105,6 +2409,36 @@ try {
                 File=$mergeFileName; Sheet=''; Row=$null
                 Status='待人工确认'; Suggest=$qtySuggest }
         }
+        if ($mirrorSideIssues.Count) {
+            $msFileName = if ($e.Merge) { Split-Path $e.Merge -Leaf } else { '' }
+            $mirrorSideSummary = if ($poPolarity -eq 'plus') { '正片数量落在左侧镜像区' } else { '负片数量落在右侧镜像区' }
+            $issues += [pscustomobject]@{
+                Order=$o; Type='光度镜像区放反'; Summary=$mirrorSideSummary
+                Detail=($mirrorSideIssues -join '；')
+                Location=(($msFileName + ' / ' + (@($mirrorSideLocs) -join '；')) -join '')
+                File=$msFileName; Sheet=''; Row=$null
+                Status='待人工确认'
+                Suggest='待人工确认：PO 是唯一真相源，按 PO 光度符号把错放的光度镜像区数量迁回正确一侧后重跑'
+            }
+        }
+        if ($powerHeaderIssues.Count) {
+            $issues += [pscustomobject]@{
+                Order=$o; Type='光度列符号异常'; Summary='光度表头不是“负→0→正”连续梯度'
+                Detail=(($powerHeaderIssues -join '；') + $(if ($powerHeaderEvidences) { "；表头：" + ($powerHeaderEvidences -join '；') } else { '' }))
+                Location=($powerHeaderLocs -join '；')
+                File=$(if ($e.Merge) { Split-Path $e.Merge -Leaf } else { '' }); Sheet=''; Row=$null
+                Status='待人工确认'; Suggest='核对二维表光度表头符号和列顺序，确认后重跑'
+            }
+        }
+        if ($subtotalPowerIssues.Count) {
+            $issues += [pscustomobject]@{
+                Order=$o; Type='小计与明细光度错位'; Summary='小计列与明细列发生跨列错位'
+                Detail=(($subtotalPowerIssues -join '；') + $(if ($subtotalPowerEvidences) { "；证据：" + ($subtotalPowerEvidences -join '；') } else { '' }))
+                Location=($subtotalPowerLocs -join '；')
+                File=$(if ($e.Merge) { Split-Path $e.Merge -Leaf } else { '' }); Sheet=''; Row=$null
+                Status='待人工确认'; Suggest='把小计行与明细矩阵按同一光度列对齐，确认后重跑'
+            }
+        }
         # 本单本来就没有 PI → 价格是「未核对」，不是异常，不生成 价格 异常
         if ($priceVerdict -ne '一致' -and -not $piExempt) {
             $priceSummary = if ($lineCheck -eq '不一致' -and $totalCheck -eq '不一致') { '发票行金额和总额都对不上' }
@@ -2126,7 +2460,7 @@ try {
 
     # ---------- 运行指纹：每次运行都必须重新计算，用于证明"本次结果对应这批文件的当前内容" ----------
     # WorkBuddy 等 agent 不允许复用历史 memory / 旧 JSON / 旧报告；汇报时必须带上 RunId
-    $scriptVersion = '2026-11-24.8'
+    $scriptVersion = '1.1'
     $inputHashes = foreach ($f in ($files | Sort-Object FullName)) {
         try {
             [pscustomobject]@{
@@ -2142,7 +2476,15 @@ try {
     # 脚本自身也进指纹：同一版本号下改了代码，RunId 也必须变，杜绝「同名版本复用旧结论」
     $scriptHash = ''
     try { if ($PSCommandPath) { $scriptHash = (Get-FileHash $PSCommandPath -Algorithm SHA256).Hash } } catch {}
-    $fpRaw = (($inputHashes | ForEach-Object { $_.SHA256 }) -join '') + $mappingHash + $scriptVersion + $scriptHash
+    # 所有影响判定口径的开关都要进指纹：同输入不同口径必须得到不同 RunId
+    # StrictPowerLayout=是否启用全表头光度符号校验；Profile=映射/品名口径。
+    # -OrderPattern 是筛选范围（会改变输入文件集合，已体现在 inputHashes 里），不重复计入；
+    # -SkipMergeQty/-AcceptBaseline 是运维开关，不改变判定口径，不进指纹。
+    $optsSalt = @(
+        "StrictPowerLayout=$([bool]$StrictPowerLayout)"
+        "Profile=$Profile"
+    ) -join '|'
+    $fpRaw = (($inputHashes | ForEach-Object { $_.SHA256 }) -join '') + $mappingHash + $scriptVersion + $scriptHash + $optsSalt
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $fpHash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($fpRaw))) -replace '-','')
     $runId = $fpHash.Substring(0, 12).ToLower()
@@ -2182,7 +2524,7 @@ try {
             }
             $baselineNote = "已与基准比对（$($baseMap.Count) 个文件）"
             if ($newFileList.Count) {
-                $baselineNote += "；另有 $($newFileList.Count) 个新增文件（未在基准内，不计异常），清单见「证据明细」页"
+                $baselineNote += "；另有 $($newFileList.Count) 个新增文件（未在基准内，不计异常），清单见「问题清单」页"
             }
         } catch {
             $baselineNote = "基准文件读取失败，已跳过文件变动检查：$($_.Exception.Message)"
@@ -2241,13 +2583,13 @@ try {
     $data = [pscustomobject]@{
         Meta = [pscustomobject]@{
             Root=$Root; MappingFile=$(if ($Mapping) { Split-Path $Mapping -Leaf } else { '' }); GeneratedAt=(Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-            RunId=$runId; ScriptVersion=$scriptVersion; MappingSHA256=$mappingHash
+            RunId=$runId; ScriptVersion=$scriptVersion; ActiveProfileName=$script:ActiveProfileName; StrictPowerLayout=[bool]$StrictPowerLayout; MappingSHA256=$mappingHash
             MappingAvailable=$mappingAvailable; MappingNote=$mappingNote; MappingKind=$mappingKind
             Profile=$custProfile.name; Client=$custProfile.displayName; ReportTitle=$custProfile.report.title
             InputCount=$inputHashes.Count; InputHashes=$inputHashes
             OrderPattern=$OrderPattern
             OrderPatternNote=$(if ($OrderPatternExplicit) { "本次仅检查文件名匹配「$OrderPattern」的订单段，其余文件未纳入核对" } else { '' })
-            NewFilesNote=$(if ($newFileList.Count) { "另有 $($newFileList.Count) 个新增文件（未在基准内，不计异常），清单见「证据明细」页" } else { '' })
+            NewFilesNote=$(if ($newFileList.Count) { "另有 $($newFileList.Count) 个新增文件（未在基准内，不计异常），清单见「问题清单」页" } else { '' })
             NewFileList=@($newFileList)
             Customers=(($results | ForEach-Object { $_.Customer } | Where-Object { $_ } | Sort-Object -Unique) -join ' / ')
             OrderCount=$results.Count; TotalAmount=[math]::Round($total,2)
@@ -2333,7 +2675,7 @@ try {
     [void]$sb.AppendLine('## 请你反馈')
     [void]$sb.AppendLine('上面每条如果是单据写错，改完告诉我重跑；如果数据本身没问题，回复说明即可。')
     [void]$sb.AppendLine('')
-    [void]$sb.AppendLine("明细见 Excel（综合汇报 / 异常清单 / 逐单结论 / 证据明细）。文件基准：$baselineNote")
+    [void]$sb.AppendLine("明细见 Excel（1 页：运行情况 + 问题清单，按直径归类→光度正负→二维表填位→数量金额分组，每条给应为/实际与位置）。文件基准：$baselineNote")
 
     $summaryPath = Join-Path (Split-Path $Out -Parent) 'audit_summary.md'
     [System.IO.File]::WriteAllText($summaryPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
