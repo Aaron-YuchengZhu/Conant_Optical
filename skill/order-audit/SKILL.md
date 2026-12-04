@@ -4,7 +4,6 @@ description: Audit optical lens orders from multiple customers via profiles by m
 ---
 
 > 版本：2.4.1（三段链式核对：A 客户PO→二维表、B 二维表→PI、C PO→PI 传递不单独核；三段各自独立出状态，脏 PO 降级标注不硬猜。问题环节写 A环节/B环节+描述（不暴露报错编号），表格不再渲染说明；HKO 干净集与泛化脏集统一为一条 Python 入口，PowerShell 冻结为 legacy 基线。继承 2.3 分层对齐多对多、备注/图片线索）
-> v1.1：双路线命令 + PO 极性镜像侧别 + 1 页极简报告 + 一键入口。
 
 # 订单三方核查（PO / 二维表 / 发票）
 
