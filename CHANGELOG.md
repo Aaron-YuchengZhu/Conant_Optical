@@ -4,6 +4,16 @@
 
 ---
 
+## [2.4.1b] — 2026-12-04
+
+交付包拆分：核心 zip 去掉 OCR 依赖（原 120MB 超 workbuddy 上传上限），OCR 改为独立包安装到指定目录。
+
+- `order-audit-v2.4.1.zip`：仅核心 skill + Excel 依赖，约 0.5MB。
+- `ocr-deps-v2.4.1-py313-win64.zip`：OCR/PDF 依赖（RapidOCR + PyMuPDF + numpy/opencv/onnxruntime，Python 3.13 Windows 64 位），约 165MB，单独解压到固定目录。
+- `_bootstrap_path.py`：新增 `ORDER_AUDIT_OCR_HOME` 环境变量指向 OCR 依赖目录；核心不设也能跑 Excel 核对。
+- `bootstrap.py` / `SKILL.md`：更新 OCR 自检提示与安装说明；旧随包 `_vendor_ocr` 布局仍兼容。
+- 实测：外部 OCR 目录 `RapidOCR()` 初始化成功、PDF 文本层抽取与图片 OCR 均可用；核心包解压后独立跑通真实订单核对。
+
 ## [2.4.1] — 2026-12-04
 
 按用户反馈：LA-722 客户 PO 是光度矩阵，二维表表头口径 606、矩阵数字格合计 655（多 49 ≈ 8.1%），备注写明「只能多不能少、多出不超过10%」——属业务允许差异，此前 A 段只写通用「脏件没法核」，没给出这个结论。

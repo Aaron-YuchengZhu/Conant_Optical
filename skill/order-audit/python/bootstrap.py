@@ -29,7 +29,8 @@ except Exception:
     pass
 
 REQUIRED = {'openpyxl': '3.1.5', 'xlrd': '2.0.2'}
-# OCR 依赖（文档处理层用，随包在 _vendor_ocr/）；缺失只影响 PDF/图片处理，不影响 Excel 核对。
+# OCR 依赖（文档处理层用，独立包装在 ORDER_AUDIT_OCR_HOME 指定的目录）；
+# 缺失只影响 PDF/图片处理，不影响 Excel 核对。
 OCR_OPTIONAL = ['rapidocr_onnxruntime', 'onnxruntime', 'cv2', 'pymupdf']
 
 
@@ -90,7 +91,8 @@ def main():
             pass
     print('  [OCR] %d/%d 可用 (%s)%s' % (
         len(ocr_ok), len(OCR_OPTIONAL), ', '.join(OCR_OPTIONAL),
-        '' if len(ocr_ok) == len(OCR_OPTIONAL) else ' — 文档处理层(PDF/图片)将不可用'))
+        '' if len(ocr_ok) == len(OCR_OPTIONAL)
+        else ' — 文档处理层(PDF/图片)不可用：设 ORDER_AUDIT_OCR_HOME 指向 OCR 依赖目录'))
     if not missing:
         print('环境就绪，可以运行核对：python run_audit.py <订单包目录>')
         print('文档处理：python run_audit.py <订单包目录> --preprocess（PDF/图片/截图规整）')

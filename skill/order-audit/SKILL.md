@@ -33,9 +33,10 @@ description: Audit optical lens orders from multiple customers via profiles by m
 先走**文档处理层**规整成 PO 行再核对，见 [document-processing](references/document-processing.md)：
 PDF 文本层优先、无文本层才 OCR；OCR 按坐标还原行；微信聊天截图只作规格补充，不产出 PO 行。
 
-**环境自检（业务电脑 workbuddy 用，零 pip）**：依赖已随 skill 打包在 `python/_vendor/`
-（Excel 解析）与 `python/_vendor_ocr/`（OCR/PDF：RapidOCR + PyMuPDF，CPU 即可，核显也能跑），
-无需安装 Python 包、无需配 PYTHONPATH。只要有一台装了 Python 3.8+ 的电脑即可。
+**环境自检（业务电脑 workbuddy 用，零 pip）**：Excel 解析依赖随 skill 打包在 `python/_vendor/`，
+无需安装、无需配 PYTHONPATH；只要一台装了 Python 3.8+ 的电脑即可。
+OCR/PDF 依赖（RapidOCR + PyMuPDF，CPU 即可）为**独立包**，按下面「OCR 依赖安装」装到指定目录。
+不装也能做 Excel 三方核对，只有 `--preprocess`（PDF/图片/截图规整）才需要。
 
 ```powershell
 # 1) 检查环境（打印 openpyxl/xlrd/OCR 状态；缺依赖时给修复命令）
@@ -58,6 +59,23 @@ python python/batch_audit.py "C:\orders\泛化测试集" -o "C:\orders\输出\�
 数量单位按原单不换算；价格核对「数量 + 每行小计 + 总价」，容差 0.02。
 报错类型词表见 `references/error-types.json`（仅供内部参考，报告不再渲染）：①直径归类 ②光度正负 ③二维表填位 ④数量金额 ⑤需补充再跑 ⑥品名 ⑦其他。
 文档处理层的 OCR 能力边界：能认文字，但**矩阵光度表的行列关系**无法可靠还原（有二维表时优先用二维表核对，不必依赖 OCR）；无二维表的矩阵订单仍需规整模板或人工确认。
+
+### OCR 依赖安装（可选，仅 --preprocess 需要）
+
+OCR 依赖不随核心 skill 打包（体积大、且编译型包与 Python 小版本绑定）。装一次即可，所有入口通用：
+
+```powershell
+# 1) 把 ocr-deps-vX.Y.Z.zip 解压到某个固定目录，例如 C:\order-audit\ocr-deps
+#    该目录下应能看到 numpy / cv2 / onnxruntime / rapidocr_onnxruntime / pymupdf 等文件夹
+
+# 2) 告诉 skill 去哪找（会话级，或永久写进用户环境变量）
+$env:ORDER_AUDIT_OCR_HOME = "C:\order-audit\ocr-deps"
+
+# 3) 自检：应显示 [OCR] 4/4 可用
+python python/bootstrap.py --doctor
+```
+
+**版本匹配**：OCR 包里的 numpy/onnxruntime/cv2 是编译型，按目标电脑的 Python 版本准备（当前包为 Python 3.13 / Windows 64 位）。换 Python 版本就重新解压对应版本的 OCR 包。设好环境变量后 `--preprocess` / `run_docproc.py` 即可用。
 
 ### PowerShell 两条路线
 
