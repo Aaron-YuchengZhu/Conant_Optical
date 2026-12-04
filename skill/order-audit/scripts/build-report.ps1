@@ -23,12 +23,12 @@ function ColLetter([int]$n) {
 }
 function F2($v) { if ($null -eq $v -or "$v" -eq '') { return '—' }; return ([math]::Round([double]$v, 2)).ToString('0.00') }
 
-# 旧编号 → A/B 环节-报错X 新口径（与 error-types.json 一致）
+# 旧编号 → A环节 / B环节 + 问题名（不暴露代码、不编号）
 $stageMap = @{
-  '① 直径归类' = 'A环节-报错1 数量不一致'; '② 光度正负' = 'A环节-报错2 需人工核对'
-  '③ 二维表填位' = 'A环节-报错3 需预处理'; '④ 数量金额' = 'A环节-报错4 无客户PO'
-  '⑤ 需补充再跑' = 'B环节-报错5 需补充再跑'; '⑥ 品名' = 'B环节-报错6 其他'
-  '⑦ 其他' = 'B环节-报错6 其他'
+  '① 直径归类' = 'A环节 直径归类'; '② 光度正负' = 'A环节 光度正负'
+  '③ 二维表填位' = 'A环节 二维表填位'; '④ 数量金额' = 'B环节 数量金额'
+  '⑤ 需补充再跑' = 'B环节 需补充再跑'; '⑥ 品名' = 'B环节 品名'
+  '⑦ 其他' = 'B环节 其他'
 }
 function StageLabel($s) {
   if (-not $s) { return $s }
@@ -241,12 +241,6 @@ $supplyCount = @($supplyOrders).Count
 $reviewCount = @($reviewOrders).Count + $supplyCount
 $reviewLabel = if ($supplyCount) { "需人工复核 $reviewCount 单（其中需补充再跑 $supplyCount 单）" } else { "需人工复核 $reviewCount 单" }
 
-# ---- 环节与错误类型说明：与 Python 中间表共用 references/error-types.json ----
-$legendFile = Join-Path $PSScriptRoot '..\references\error-types.json'
-$legendRows = @()
-if (Test-Path -LiteralPath $legendFile) {
-    $legendRows = @(Get-Content -LiteralPath $legendFile -Raw -Encoding UTF8 | ConvertFrom-Json)
-}
 
 # ================= 单页内容 =================
 # 上半部分只有两行信息（各占一行高），表头移到下方问题清单开头并冻结
@@ -272,7 +266,6 @@ if (-not $dataRows.Count) {
 $sheet = @{ Name = '核对报告'; HeadRows = $headRows; Rows = $dataRows
     Headers = @('订单号', '问题环节', '问题', '原单显示', '应显示', '问题文件名')
     Widths = @(22, 18, 40, 42, 42, 30); ColStyles = @(5, 5, 5, 5, 5, 5) }
-$legendSheet = @{ Name = '环节与错误类型说明'; Headers = @('类别', '名称', '含义 / 涉及问题'); Rows = $legendRows }
 
 # ---------------- 写 XLSX ----------------
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('hko_rpt_' + [guid]::NewGuid().ToString('N'))
@@ -342,28 +335,6 @@ foreach ($r in $sh.Rows) {
     [void]$sb.Append('</row>')
 }
 $lastDataRow = $rowNum
-
-# ---- 表格下方追加「环节与错误类型说明」（不再单独 sheet） ----
-$rowNum += 2
-$rowNum++
-[void]$sb.Append("<row r=""$rowNum"" ht=""24"" customHeight=""1""><c r=""A$rowNum"" s=""7"" t=""inlineStr""><is><t>环节与错误类型说明</t></is></c></row>")
-$merges += 'A' + $rowNum + ':' + $lastCol + $rowNum
-$rowNum++
-[void]$sb.Append("<row r=""$rowNum"" ht=""24"" customHeight=""1"">")
-for ($c = 0; $c -lt $legendSheet.Headers.Count; $c++) {
-    [void]$sb.Append("<c r=""$((ColLetter ($c+1))+$rowNum)"" s=""1"" t=""inlineStr""><is><t>" + (Esc $legendSheet.Headers[$c]) + '</t></is></c>')
-}
-[void]$sb.Append('</row>')
-foreach ($lr in $legendSheet.Rows) {
-    $rowNum++
-    [void]$sb.Append("<row r=""$rowNum"">")
-    for ($c = 0; $c -lt 3; $c++) {
-        $v = $lr[$c]
-        if ($null -eq $v -or "$v" -eq '') { [void]$sb.Append("<c r=""$((ColLetter ($c+1))+$rowNum)"" s=""5""/>"); continue }
-        [void]$sb.Append("<c r=""$((ColLetter ($c+1))+$rowNum)"" s=""5"" t=""inlineStr""><is><t xml:space=""preserve"">" + (Esc ([string]$v)) + '</t></is></c>')
-    }
-    [void]$sb.Append('</row>')
-}
 
 [void]$sb.Append('</sheetData>')
 if ($lastDataRow -gt $headerRow) {
