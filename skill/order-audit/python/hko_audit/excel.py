@@ -1,8 +1,10 @@
-"""Excel 读取统一封装：.xlsx 用 openpyxl，.xls 用 xlrd，无需 Excel COM。
+"""Excel 读取统一封装：.xlsx 用 openpyxl，.xls 用 xlrd，HTML 伪装表用标准库解析。
 
 返回二维 list（行优先，值为 str/float/int/None），供各解析器共用。
 """
 import os
+import re
+from html.parser import HTMLParser
 
 _xlrd = None
 
@@ -15,12 +17,100 @@ def _get_xlrd():
     return _xlrd
 
 
+def _is_html(path):
+    """PO 原件常是 Excel「另存为网页」的 .xls，xlrd 读不了，先看文件头。"""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(512).lower()
+        return b'<html' in head or b'<!doctype' in head or b'<table' in head
+    except Exception:
+        return False
+
+
+class _TableParser(HTMLParser):
+    """HTML 表格 → 行列表。空单元格保留以对齐表头列位。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows = []
+        self._row = None
+        self._cell = None
+        self._colspan = 1
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('script', 'style'):
+            self._skip += 1
+        elif tag == 'tr' and self._row is None:
+            self._row = []
+        elif tag in ('td', 'th') and self._row is not None and self._cell is None:
+            self._cell = []
+            a = dict(attrs)
+            span = a.get('colspan', '1')
+            try:
+                n = max(1, min(int(span), 100))
+            except (TypeError, ValueError):
+                n = 1
+            self._colspan = n
+        elif tag == 'br' and self._cell is not None:
+            self._cell.append(' ')
+
+    def handle_data(self, data):
+        if self._cell is not None and not self._skip:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ('script', 'style') and self._skip:
+            self._skip -= 1
+        elif tag in ('td', 'th') and self._cell is not None:
+            txt = ''.join(self._cell).replace('\xa0', ' ').strip()
+            self._row.append(_html_cell(txt))
+            self._row.extend([''] * (self._colspan - 1))
+            self._cell = None
+            self._colspan = 1
+        elif tag == 'tr' and self._row is not None:
+            self.rows.append(self._row)
+            self._row = None
+
+
+def _html_cell(t):
+    """数字文本转 float（含千分位逗号与 '25.' 写法），其余原样。"""
+    if not t:
+        return t
+    s = t.replace(',', '')
+    if re.fullmatch(r'[-+]?(?:\d+\.?\d*|\.\d+)', s):
+        try:
+            return float(s)
+        except ValueError:
+            pass
+    return t
+
+
+def _read_html(path, max_rows):
+    raw = open(path, 'rb').read()
+    text = None
+    for enc in ('utf-8', 'gb18030'):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode('utf-8', 'replace')
+    p = _TableParser()
+    p.feed(text)
+    rows = p.rows
+    return {'html': rows[:max_rows] if max_rows else rows}
+
+
 def read_sheets(path, max_rows=None):
     """Read a workbook into {sheet_name: [[cell, ...], ...]}.
 
     cell values: str / float / int / None. Numbers are kept numeric.
     """
     ext = os.path.splitext(path)[1].lower()
+    if ext in ('.htm', '.html') or _is_html(path):
+        return _read_html(path, max_rows)
     if ext in ('.xlsx', '.xlsm'):
         return _read_xlsx(path, max_rows)
     if ext == '.xls':

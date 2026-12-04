@@ -9,7 +9,7 @@ from . import classify, po, pi, mapping, checker, report
 
 def _ok_regular(pf):
     """文件是否可能是规整列表型 PO（未被判为脏输入且扩展名可解析）。"""
-    if not pf.lower().endswith(('.xlsx', '.xls', '.csv')):
+    if not pf.lower().endswith(('.xlsx', '.xls', '.csv', '.htm', '.html')):
         return False
     need, _ = classify.needs_preprocessing(pf)
     return not need
@@ -110,7 +110,7 @@ def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=F
             preprocess_notes.append('%s: %s' % (os.path.relpath(pf, pkg_dir), reason))
     else:
         for pf in raw_files:  # 只用原始 PO，PO.C 留到 2b 兜底
-            if not pf.lower().endswith(('.xlsx', '.xls', '.csv')):
+            if not pf.lower().endswith(('.xlsx', '.xls', '.csv', '.htm', '.html')):
                 continue
             need, reason = classify.needs_preprocessing(pf)
             if need:
@@ -140,7 +140,7 @@ def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=F
         po_source_note += '原始 PO 未能解析，改用 PO.C 转写件; '
         used_poc_fallback = True
         for pf in poc_files:
-            if not pf.lower().endswith(('.xlsx', '.xls', '.csv')):
+            if not pf.lower().endswith(('.xlsx', '.xls', '.csv', '.htm', '.html')):
                 continue
             need, reason = classify.needs_preprocessing(pf)
             if need:

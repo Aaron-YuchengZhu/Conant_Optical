@@ -4,6 +4,15 @@
 
 ---
 
+## [2.4.2] — 2026-12-04
+
+HTML 解析：客户 PO 原件常是 Excel「另存为网页」的 .xls/.htm（xlrd 报 `Expected BOF record; found b'<html'`），此前被判脏件丢弃。本版用标准库 `html.parser` 读 HTML 表格，零新依赖。
+
+- `excel.py`：新增 `_is_html()` 嗅探文件头（.htm/.html 或含 `<html/<table` 的伪装 .xls）→ `_read_html()` 用 `HTMLParser` 抽 `<tr>/<td>`，处理 `colspan` 展开与千分位数字，复用统一 `read_sheets()` 入口。
+- `classify.py`：去掉「网页另存=脏件」判定；`_joined_text()` 在无单元格文本时回退读原始 HTML 取签名，`needs_preprocessing()` 不再把 HTML 当需预处理。
+- `main.py`：PO 候选扩展名过滤加入 `.htm/.html`（含 `_ok_regular()`）。
+- `test_html_po.py`：回归检查——PO3504.xls 合计 70957、PO3538.xls 合计 1939，两段 A/B/C 核对链均 OK。
+
 ## [2.4.1b] — 2026-12-04
 
 交付包拆分：核心 zip 去掉 OCR 依赖（原 120MB 超 workbuddy 上传上限），OCR 改为独立包安装到指定目录。

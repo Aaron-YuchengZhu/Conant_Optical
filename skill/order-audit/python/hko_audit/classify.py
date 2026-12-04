@@ -23,6 +23,19 @@ def _joined_text(path, max_rows=20):
                 parts.extend(cell_text(v) for v in row if v is not None)
     except Exception:
         pass
+    if not parts:
+        # HTML 伪装成 .xls 时文件头不在表格单元格里；直接读文本取签名。
+        try:
+            with open(path, 'rb') as f:
+                raw = f.read(20000)
+            for enc in ('utf-8', 'gb18030'):
+                try:
+                    parts.append(raw.decode(enc))
+                    break
+                except UnicodeDecodeError:
+                    continue
+        except Exception:
+            pass
     return ' '.join(parts)[:8000].lower()
 
 
@@ -37,14 +50,6 @@ def is_list_or_matrix_po(path):
     ext = os.path.splitext(path)[1].lower()
     if ext not in ('.xls', '.xlsx', '.xlsm', '.csv'):
         return '', ''
-    # 网页另存即使扩展名对也读不了
-    try:
-        with open(path, 'rb') as f:
-            head = f.read(200).lower()
-        if b'<html' in head or b'<!doctype' in head:
-            return '', '网页另存（HTML 伪装成 .xls）'
-    except Exception:
-        pass
     if has_list_sheet(path):
         return 'list', '含「品名列+数量列」的规整列表 sheet'
     text = _joined_text(path, max_rows=30)
@@ -69,13 +74,6 @@ def needs_preprocessing(path):
     kind, reason = is_list_or_matrix_po(path)
     if kind:
         return False, ''
-    try:
-        with open(path, 'rb') as f:
-            head = f.read(200).lower()
-        if b'<html' in head or b'<!doctype' in head:
-            return True, '网页另存（HTML 伪装成 .xls），需 HTML 表格解析'
-    except Exception:
-        pass
     text = _joined_text(path, max_rows=30)
     if 'proposal' in text and ('stock' in text or 'rotura' in text) and 'description' in text:
         return True, '库存建议/补货表（非规整 PO），需筛选有效行'
