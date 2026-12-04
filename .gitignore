@@ -20,3 +20,6 @@ desktop.ini
 .DS_Store
 CON
 交付/
+# 随包依赖（3.5M+305M）只在交付 zip / 全局 skill 里同步，不入库 git
+skill/order-audit/python/_vendor/
+skill/order-audit/python/_vendor_ocr/

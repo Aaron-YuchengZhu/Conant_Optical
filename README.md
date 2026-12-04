@@ -29,6 +29,7 @@
 - **PowerShell 7**（`pwsh`）；Windows 下也可双击 `run-old.cmd` 等包装。
 - **Excel COM**（仅读 `.xls` 时需要；`.xlsx` 直接解 zip 读 XML，不需要 Excel）。
 - 统一入口 `python/run_audit.py <订单目录>` 自带依赖（python 目录下的 `_vendor` / `_vendor_ocr`），干净集与脏集同一条路，无需另装第三方包。
+- 依赖目录（`_vendor` 3.5M / `_vendor_ocr` 305M）不入库 git，随交付 zip 与全局 skill 同步；从仓库 clone 后若需 OCR，先从发行包取回这两个目录。
 - PowerShell 路线为 legacy 基线，日常核对用 Python 统一入口。
 
 ---
