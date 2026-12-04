@@ -23,6 +23,19 @@ function ColLetter([int]$n) {
 }
 function F2($v) { if ($null -eq $v -or "$v" -eq '') { return '—' }; return ([math]::Round([double]$v, 2)).ToString('0.00') }
 
+# 旧编号 → A/B 环节-报错X 新口径（与 error-types.json 一致）
+$stageMap = @{
+  '① 直径归类' = 'A环节-报错1 数量不一致'; '② 光度正负' = 'A环节-报错2 需人工核对'
+  '③ 二维表填位' = 'A环节-报错3 需预处理'; '④ 数量金额' = 'A环节-报错4 无客户PO'
+  '⑤ 需补充再跑' = 'B环节-报错5 需补充再跑'; '⑥ 品名' = 'B环节-报错6 其他'
+  '⑦ 其他' = 'B环节-报错6 其他'
+}
+function StageLabel($s) {
+  if (-not $s) { return $s }
+  if ($stageMap.ContainsKey($s)) { return $stageMap[$s] }
+  return $s
+}
+
 # ---- 把 issue 归到业务员核对流程的某一环节 ----
 function FlowOf($x) {
     $t = "$($x.Type)"; $det = "$($x.Detail)"; $sum = "$($x.Summary)"
@@ -249,7 +262,7 @@ foreach ($o in $orders) {
     $xs = @($xs | Sort-Object @{ Expression = { $f = FlowOf $_; $idx = [array]::IndexOf($flowList, $f); if ($idx -lt 0) { 99 } else { $idx } } })
     foreach ($x in $xs) {
         $d = Describe $x
-        $dataRows += ,@{ Cells = @($o.Order, (FlowOf $x), "$($d.Human)", "$($d.Orig)", "$($d.Two)", (ShortLoc $x)) }
+        $dataRows += ,@{ Cells = @($o.Order, (StageLabel (FlowOf $x)), "$($d.Human)", "$($d.Orig)", "$($d.Two)", (ShortLoc $x)) }
     }
 }
 if (-not $dataRows.Count) {
