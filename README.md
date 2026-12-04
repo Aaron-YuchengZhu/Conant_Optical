@@ -1,6 +1,6 @@
 # Conant Optical — 订单三方核查工具
 
-> skill 版本：**2.4**（2026-12-04） · 版本规则见 [版本说明.md](版本说明.md) · 逐次改动见 [CHANGELOG.md](CHANGELOG.md)
+> skill 版本：**2.4.1**（2026-12-04） · 版本规则见 [版本说明.md](版本说明.md) · 逐次改动见 [CHANGELOG.md](CHANGELOG.md)
 
 光学镜片订单的**三方核查**自动化脚本：把客户 PO、内部合并二维表、PI/CI 发票放在一起，只回答三件事——
 

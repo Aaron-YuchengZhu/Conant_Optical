@@ -165,16 +165,96 @@ def _pair_by_qty(merge_rows, inv_lines, max_group=3):
     return pairs
 
 
-def _check_po_to_merge(po_groups, merge_rows, res, pkg_dir):
+def _matrix_fingerprint(merge_file, merge_rows, notes=None):
+    """脏 PO 是「有度片任务单」光度矩阵时，用矩阵数字格合计补一个数量指纹。
+
+    LA-722 这类包：客户 PO 无法解析，但二维表本身就是按矩阵铺的——表头
+    「数量：」是一个手填口径（606），矩阵里逐格数量合计才是实际应发（655）。
+    备注写明「特殊品种，只能多不能少，且多出的数量不能超过10%」，属业务
+    允许差异。这里把矩阵合计、备注规则作为人工核对线索附给 A 段，不硬判错。
+
+    返回 (matrix_total, header_qty, rule_text)；无矩阵差异则返回 (None, None, None)。
+    """
+    rule = None
+    for nt in (notes or {}).get('text_notes', []):
+        t = nt.get('text', '')
+        if '只能多不能少' in t and ('10%' in t or '不超过' in t):
+            rule = t.replace('\n', '；')
+            break
+    if not merge_file:
+        return None, None, rule
+    try:
+        sheets = read_sheets(merge_file)
+    except Exception:
+        return None, None, rule
+    # 表头「数量：」合计（手填口径）；矩阵格合计按 sheet 逐个对比。
+    for sn, rows in sheets.items():
+        if not any('BASE/ADD' in [cell_text(v).strip() for v in row] for row in rows):
+            continue
+        header_row = None
+        base_col = add_start = add_end = None
+        for ri, row in enumerate(rows):
+            cells = [cell_text(v).strip() for v in row]
+            if 'BASE/ADD' in cells:
+                header_row = ri
+                for ci, c in enumerate(cells):
+                    if c == 'BASE/ADD':
+                        base_col = ci
+                    elif c.startswith('+'):
+                        add_start = ci if add_start is None else add_start
+                        add_end = ci
+                if add_start is None:  # 只有 BASE/ADD 无 '+' 列，不是光度矩阵
+                    break
+        # 数字格在表头行以下：行号列（SPH/BASE）为纯数字，右侧 '+' 列为数量
+        total = 0.0
+        # 备注「只能多不能少」在含差异的那张 sheet 上——只对有该规则的 sheet 取矩阵合计
+        has_rule = any('只能多不能少' in cell_text(v) for row in rows for v in row)
+        sheet_qty = next((r['qty'] for r in merge_rows if r['sheet'] == sn), None)
+        if not has_rule:
+            continue
+        for ri, row in enumerate(rows):
+            if header_row is None or ri <= header_row or base_col is None or add_start is None:
+                continue
+            cells = [cell_text(v).strip() for v in row]
+            if len(cells) <= add_end:
+                continue
+            head = cells[base_col].strip() if base_col < len(cells) else ''
+            if not re.fullmatch(r'\d+(\.\d+)?', head):  # SPH/BASE 行号列
+                continue
+            for c in cells[add_start:add_end + 1]:
+                n = _num(c)
+                if n is not None and n > 0:
+                    total += n
+        if total > 0 and sheet_qty is not None and abs(total - sheet_qty) > 1e-6:
+            return total, sheet_qty, rule
+    return None, None, rule
+
+
+def _check_po_to_merge(po_groups, merge_rows, res, pkg_dir, notes=None, merge_file=None):
     """A 段：客户 PO → 二维表 数量核对。
 
     客户 PO 常是脏件（PDF/截图/矩阵/EDI），解析不了就分级降级，
     不硬猜、不误报错误。返回 dict(status, detail)。
     """
     if not po_groups:
-        return {'status': '需人工核对',
-                'detail': '包内无可解析的客户 PO（脏件/截图/矩阵），'
-                          '客户PO→二维表 未能自动核对；见备注/图片线索或跑 --preprocess'}
+        detail = ('包内无可解析的客户 PO（脏件/截图/矩阵），'
+                  '客户PO→二维表 未能自动核对；见备注/图片线索或跑 --preprocess')
+        # 2.4.1：二维表本身是光度矩阵时，附矩阵数字格合计 + 备注里的业务规则，
+        # 作为「人工复核数量」线索，不硬判数量错。
+        matrix_total, header_total, rule = _matrix_fingerprint(merge_file, merge_rows, notes)
+        if matrix_total is not None:
+            diff = matrix_total - header_total
+            pct = (diff / header_total * 100) if header_total else 0
+            detail += ('；矩阵数字格合计 %g ≠ 二维表表头口径 %g（多 %g，约 %.1f%%）'
+                       % (matrix_total, header_total, diff, pct))
+            if rule:
+                detail += '；客户备注：' + rule
+            if diff > 0 and pct <= 10:
+                detail += ('；符合「只能多不能少、不超过10%」的业务允许差异，'
+                           '请人工确认后按表头数量出单')
+            else:
+                detail += '；超出业务允许差异，请人工核对'
+        return {'status': '需人工核对', 'detail': detail}
     # 一个 PO 文件常含多个 Shipment/分单（EU 一份 PO 两个 Shipment）→ po_groups
     # 已按 Shipment 拆好。这里按数量指纹找出对应本二维表的那一组，不把整文件合并。
     merge_qty = sum(float(r['qty'] or 0) for r in merge_rows)
@@ -302,7 +382,8 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
 
         # ---- 三段独立状态 ----
         # A 段：客户 PO → 二维表（数量指纹；脏件降级为需人工核对）
-        stage_a = _check_po_to_merge(po_groups, rows, res, pkg_dir)
+        stage_a = _check_po_to_merge(po_groups, rows, res, pkg_dir,
+                                     notes=notes, merge_file=mf)
         # B 段：二维表 → PI（分层对齐结果）
         stage_b = {'status': rec['status'], 'detail': rec['detail']}
         # C 段：PO → PI 是前两跳的传递，暂不单独执行
