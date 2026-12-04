@@ -29,7 +29,7 @@ function FlowOf($x) {
     if ($t -eq '光度镜像区放反' -or $t -eq '光度列符号异常' -or $t -eq '小计与明细光度错位') { return '② 光度正负' }
     if ($t -eq '二维表品名' -or $t -eq '品名复核' -or $t -eq '品名') {
         if ($det -match '直径' -or $sum -match '直径') { return '① 直径归类' }
-        return '品名'
+        return '⑥ 品名'
     }
     if ($t -eq '数量') {
         if ($det -match '小计与明细不等|双光矩阵|小计') { return '③ 二维表填位' }
@@ -37,11 +37,74 @@ function FlowOf($x) {
     }
     if ($t -eq '价格') { return '④ 数量金额' }
     if ($t -eq '文件缺失' -or $t -eq '品名未核对') { return '⑤ 需补充再跑' }
-    return '⑥ 其他'
+    return '⑦ 其他'
 }
 
 # ---- 从 issue 原文抽出「应为 / 实际」两个数 ----
-function ShouldActual($x) {
+function Pick($text, $label) {
+    if ($text -match ($label + '「([^」]*)」')) { return $Matches[1] }
+    return ''
+}
+
+# 业务口径五列：订单编号 / 检测环节 / 问题描述（说人话）/ 原单表述 / 二维表表述（或应表述为）
+function Describe($x) {
+    $det = "$($x.Detail)"; $sum = "$($x.Summary)"; $t = "$($x.Type)"
+    $poName  = Pick $det 'PO 原件'
+    $mapName = Pick $det '对照表映射'
+    $invName = Pick $det '发票'
+    $twoName = Pick $det '二维表'
+    $human = ''; $orig = ''; $two = ''
+
+    if ($t -eq '二维表品名') {
+        $field = ''; $was = ''; $now = ''
+        if ($det -match '(直径|膜层|折射率)「([^」]*)」→「([^」]*)」') {
+            $field = $Matches[1]; $was = $Matches[2]; $now = $Matches[3]
+        }
+        if ($field) { $human = "二维表把品名的${field}写成了「$now」，原来应是「$was」，两边对不上" }
+        else { $human = '二维表品名和原始品名对不上' }
+        $orig = if ($mapName) { $mapName } elseif ($poName) { $poName } else { '—' }
+        if ($twoName) {
+            $two = if ($field -and $mapName) { "现写「${twoName}」，应表述为「${mapName}」" } else { $twoName }
+        } elseif ($mapName) { $two = "应表述为「$mapName」" } else { $two = '—' }
+    }
+    elseif ($t -eq '品名复核' -or $t -eq '品名') {
+        if ($t -eq '品名') { $human = '发票品名跟对照表只是近似，需人工确认是不是同一个产品' }
+        else { $human = $sum }
+        $orig = if ($poName) { $poName } elseif ($mapName) { $mapName } elseif ($invName) { $invName } else { '—' }
+        $two = if ($twoName) { $twoName } elseif ($mapName) { "应表述为「$mapName」" } else { '—' }
+    }
+    elseif ($t -eq '数量') {
+        if ($det -match '小计\s*([\d.]+)、明细合计\s*([\d.]+)') {
+            $a = [double]$Matches[1]; $b = [double]$Matches[2]
+            $human = "小计写 $a，明细加起来是 $b，对不上（差 $([math]::Abs($b-$a))）"
+            $orig = "小计 $a"; $two = "明细合计 $b（应表述为 $b）"
+        } elseif ($det -match '数量标签\s*([\d.]+)\s*/\s*明细合计\s*([\d.]+)') {
+            $human = "数量标签写 $($Matches[1])，明细合计只有 $($Matches[2])，对不上"
+            $orig = "数量标签 $($Matches[1])"; $two = "明细合计 $($Matches[2])（应表述为 $($Matches[2])）"
+        } elseif ($det -match 'PO\s*([\d.]+)、二维表\s*([\d.]+)') {
+            $human = "原始 PO 是 $($Matches[1])，二维表写 $($Matches[2])，数量对不上"
+            $orig = "PO $($Matches[1])"; $two = "二维表 $($Matches[2])（应表述为 $($Matches[1])）"
+        } elseif ($det -match '发票总额\s*([\d.]+)\s*≠\s*行合计\s*([\d.]+)') {
+            $human = "发票总额 $($Matches[1]) 跟按行算出来的 $($Matches[2]) 对不上"
+            $orig = "票面 $($Matches[1])"; $two = "行合计 $($Matches[2])（应表述为 $($Matches[2])）"
+        } else { $human = $sum; $orig = '—'; $two = '—' }
+    }
+    elseif ($t -eq '价格') {
+        if ($det -match '发票总额\s*([\d.]+)\s*≠\s*行合计\s*([\d.]+)') {
+            $human = "发票金额 $($Matches[1]) 跟按单价数量算出来的 $($Matches[2]) 对不上"
+            $orig = "票面 $($Matches[1])"; $two = "按行重算 $($Matches[2])（应表述为 $($Matches[2])）"
+        } else { $human = $sum; $orig = '—'; $two = '—' }
+    }
+    elseif ($t -in @('光度镜像区放反', '光度列符号异常', '小计与明细光度错位')) {
+        $human = $sum
+        $orig = if ($mapName) { $mapName } elseif ($poName) { $poName } else { '—' }
+        $two = if ($twoName) { $twoName } else { '—' }
+    }
+    else { $human = $sum; $orig = '—'; $two = '—' }
+    return @{ Human = $human; Orig = $orig; Two = $two }
+}
+
+function ShortLoc_LEGACY_UNUSED($x) {
     $det = "$($x.Detail)"; $sum = "$($x.Summary)"; $t = "$($x.Type)"
     # 光度镜像放反：已明确给出应填位置
     if ($t -eq '光度镜像区放反') {
@@ -165,6 +228,13 @@ $supplyCount = @($supplyOrders).Count
 $reviewCount = @($reviewOrders).Count + $supplyCount
 $reviewLabel = if ($supplyCount) { "需人工复核 $reviewCount 单（其中需补充再跑 $supplyCount 单）" } else { "需人工复核 $reviewCount 单" }
 
+# ---- 环节与错误类型说明：与 Python 中间表共用 references/error-types.json ----
+$legendFile = Join-Path $PSScriptRoot '..\references\error-types.json'
+$legendRows = @()
+if (Test-Path -LiteralPath $legendFile) {
+    $legendRows = @(Get-Content -LiteralPath $legendFile -Raw -Encoding UTF8 | ConvertFrom-Json)
+}
+
 # ================= 单页内容 =================
 # 上半部分只有两行信息（各占一行高），表头移到下方问题清单开头并冻结
 $headRows = @()
@@ -172,23 +242,24 @@ $headRows += ,@{ Cells = @("运行情况：共 $orderCount 单　|　有问题 $
 $headRows += ,@{ Cells = @('说明：需人工复核＝模糊映射/规则不一定对错/缺单据，需人工决断；确定错误计入「有问题」。'); Style = 5; FixedH = 20 }
 
 $dataRows = @()
-$flowList = @('① 直径归类','② 光度正负','③ 二维表填位','④ 数量金额','⑤ 需补充再跑','品名','⑥ 其他')
+$flowList = @('① 直径归类','② 光度正负','③ 二维表填位','④ 数量金额','⑤ 需补充再跑','⑥ 品名','⑦ 其他')
 foreach ($o in $orders) {
     $xs = @($issuesByOrder[$o.Order])
     if (-not $xs.Count) { continue }
     $xs = @($xs | Sort-Object @{ Expression = { $f = FlowOf $_; $idx = [array]::IndexOf($flowList, $f); if ($idx -lt 0) { 99 } else { $idx } } })
     foreach ($x in $xs) {
-        $sa = ShouldActual $x
-        $dataRows += ,@{ Cells = @($o.Order, (FlowOf $x), "$($x.Summary)", $sa[0], $sa[1], (ShortLoc $x)) }
+        $d = Describe $x
+        $dataRows += ,@{ Cells = @($o.Order, (FlowOf $x), "$($d.Human)", "$($d.Orig)", "$($d.Two)") }
     }
 }
 if (-not $dataRows.Count) {
-    $dataRows += ,@{ Cells = @('（全部通过，无问题）', '', '', '', '', '') }
+    $dataRows += ,@{ Cells = @('（全部通过，无问题）', '', '', '', '') }
 }
 
 $sheet = @{ Name = '核对报告'; HeadRows = $headRows; Rows = $dataRows
-    Headers = @('订单号', '核对环节', '问题', '应为', '实际', '位置')
-    Widths = @(22, 15, 30, 38, 38, 52); ColStyles = @(5, 5, 5, 5, 5, 5) }
+    Headers = @('订单编号', '检测环节', '问题描述', '原单表述', '二维表表述（或应表述为）')
+    Widths = @(22, 15, 40, 42, 46); ColStyles = @(5, 5, 5, 5, 5) }
+$legendSheet = @{ Name = '环节与错误类型说明'; Headers = @('类别', '名称', '含义 / 涉及问题'); Rows = $legendRows }
 
 # ---------------- 写 XLSX ----------------
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('hko_rpt_' + [guid]::NewGuid().ToString('N'))
@@ -270,18 +341,47 @@ if ($merges.Count) {
 [void]$sb.Append('</worksheet>')
 Write-Xml (Join-Path $tmp 'xl\worksheets\sheet1.xml') $sb.ToString()
 
+# ---- sheet2: 环节与错误类型说明（与 Python 中间表同源） ----
+$sb2 = New-Object System.Text.StringBuilder
+[void]$sb2.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+[void]$sb2.Append('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>')
+[void]$sb2.Append('<col min="1" max="1" width="12" customWidth="1"/><col min="2" max="2" width="20" customWidth="1"/><col min="3" max="3" width="90" customWidth="1"/></cols><sheetData>')
+$lr = 0
+$lr++
+[void]$sb2.Append("<row r=""$lr"" ht=""24"" customHeight=""1"">")
+for ($c = 0; $c -lt $legendSheet.Headers.Count; $c++) {
+    [void]$sb2.Append("<c r=""$((ColLetter ($c+1))+$lr)"" s=""1"" t=""inlineStr""><is><t>" + (Esc $legendSheet.Headers[$c]) + '</t></is></c>')
+}
+[void]$sb2.Append('</row>')
+foreach ($row in $legendSheet.Rows) {
+    $lr++
+    [void]$sb2.Append("<row r=""$lr"">")
+    $cells = @($row[0], $row[1], $row[2])
+    for ($c = 0; $c -lt $cells.Count; $c++) {
+        $v = $cells[$c]
+        if ($null -eq $v -or "$v" -eq '') { [void]$sb2.Append("<c r=""$((ColLetter ($c+1))+$lr)"" s=""5""/>"); continue }
+        [void]$sb2.Append("<c r=""$((ColLetter ($c+1))+$lr)"" s=""5"" t=""inlineStr""><is><t xml:space=""preserve"">" + (Esc ([string]$v)) + '</t></is></c>')
+    }
+    [void]$sb2.Append('</row>')
+}
+[void]$sb2.Append('</sheetData></worksheet>')
+Write-Xml (Join-Path $tmp 'xl\\worksheets\\sheet2.xml') $sb2.ToString()
+
 $ct = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
-$ct += '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
+$ct += '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+$ct += '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
 Write-Xml (Join-Path $tmp '[Content_Types].xml') $ct
 Write-Xml (Join-Path $tmp '_rels\.rels') '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
 
 $wb = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
-$wb += "<sheet name=""$(Esc $sheet.Name)"" sheetId=""1"" r:id=""rId1""/></sheets></workbook>"
+$wb += "<sheet name=""$(Esc $sheet.Name)"" sheetId=""1"" r:id=""rId1""/>"
+$wb += "<sheet name=""$(Esc $legendSheet.Name)"" sheetId=""2"" r:id=""rId3""/></sheets></workbook>"
 Write-Xml (Join-Path $tmp 'xl\workbook.xml') $wb
 
 $rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
 $rels += '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
-$rels += '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'
+$rels += '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+$rels += '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>'
 Write-Xml (Join-Path $tmp 'xl\_rels\workbook.xml.rels') $rels
 
 $styles = @'

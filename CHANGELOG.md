@@ -4,6 +4,124 @@
 
 ---
 
+## [2.4] — 2026-12-04
+
+按用户 m01950/m01970 要求：三方改为链式核对、补客户PO→二维表段、统一两套报告词表、合并单一入口。
+
+### 核心改动
+- **三段链式核对**（替代 2.3 的"二维表优先单段"）：A 客户PO→二维表（按 Shipment 分组做数量指纹，一份 PO 多分单按数量找对应组；脏件/截图/矩阵降级标「需人工核对」附备注/图片线索，不硬猜）；B 二维表→PI（保留分层对齐）；C PO→PI 为传递推导，暂不单独核。三段各自独立状态写入 `CheckResult.stages`（`A_客户PO→二维表` / `B_二维表→PI` / `C_PO→PI`）。
+- `main.py`：把 2.3 的 1a 二维表优先早退移到 PO 解析之后（2d），把 `po_groups` 传给 `merge_first.try_merge_first` 做 A 段；manifest 增加 `chain`、`po_source`、`pi_fallback: False`；原来名不副实的「客户PO→二维表→PI」notes 改为真实三段描述。
+- `merge_first.py`：新增 `_check_po_to_merge()`；`try_merge_first` 增加 `po_groups` 参数。
+- **两条报告统一词表**：新增 `references/error-types.json`，Python `report.py` 与 PowerShell `build-report.ps1` 都读它生成「环节与错误类型说明」sheet（各 18 行）。品名从无编号补为 ⑥，原⑥其他挪 ⑦；`FlowOf`/`flowList` 同步。
+- 统一入口：`run_audit.py <目录>` 同时处理干净集与脏集（按内容自动识别，无路由层）；PowerShell 路线冻结为 legacy 基线。
+
+### 实测（全量 24 目录）
+- B 段（二维表→PI）：24 个有 PI 包全部 OK；23 单整体 OK、1 单金额不一致（LA-722 真实票面错误）、1 单无 PI。
+- A 段（客户PO→二维表）：12 OK / 2 数量不一致（Optiswiss-61、STAR-20 脏PO解析数量对不上，按新口径标注不硬猜）/ 10 需人工核对（OPT-102/JZO/LA-722/LBR/MPG×3/OC-047/OC-048/ZY-77 脏件降级）/ 1 无 PI。
+- 两份报告说明 sheet 均已验证：Python 中间表 4 sheet（含文件识别清单+说明）；PowerShell 测试报告 2 sheet（核对报告+说明），各 18 行。
+
+### 边界
+- A 段只核数量，不逐行配品名（PO 品名与二维表品名分属客户/翻单两套描述，无可靠映射时不做）；差异交备注/图片人工判断。
+- C 段暂不单独执行，A+B 通过即隐含通过；无二维表的包不走三段链（保持原逐行核对）。
+
+---
+
+## [2.3] — 2026-12-04
+
+按业务新口径重构二维表优先路径：**客户 PO 为准 → 核二维表 → 核 PI**；对不上的地方看表格文字备注和图片备注，不硬猜。
+
+### 核心改动
+- `python/hko_audit/alignment.py`（新）：**分层对齐**替代旧「精确覆盖回溯」。先按数量一对一精确匹配，剩余 sheet 与剩余 PI 行做聚合对比，差额 0 即核对通过。解决 2.2.1 无法处理的多对多（SOLO-150、MPG-165/166、STAR-20、VSA-071、WP249/252）——这 6 包此前回退原路径误报「品名不一致」，本版全部核对通过。
+- `python/hko_audit/notes.py`（新）：抽取包内文字备注（对照表「订单备注/注意点」列、规格变更、降级说明），列出内嵌图片（xlsx/docx）与独立图片文件供人工查看；`relevant()` 按品名关键词筛出与本单相关的备注，通用包装说明降权。
+- `python/hko_audit/merge_first.py`：`try_merge_first` 用分层对齐生成结果；多张 PI 按数量合计去重（CI/PI 副本只核一张）；某张 PI 对不上时跳过而非整体失败；核对链/降级备注/图片线索写入 `notes`（自动进入 JSON 与中间表）。
+- `python/hko_audit/pi.py`：表头识别新增 `Product` 列（MPG 系列 PI 真实品名在 R13 `Product` 列，此前误取 PO 号）；首个表头行后 5 行内补找 Product 列。
+- `python/hko_audit/merge_first.py`：`find_merge_files` 增加内容识别——前几行含「有度片任务单」的文件（LA-722 订单.xls）也认作二维表，无需文件名含「二维表/780」。
+- `main.py`：1a 早退分支调用 `notes.collect()` 并把备注传给 `try_merge_first`；manifest 增加 `remark_notes`。
+
+### 实测（全量 24 目录，2026-12-04）
+- OK 21 单：EU×2、EU-1082×2、DI-482、SOLO-150、OPT-102、HLIN-287、JZO-170、LBR-166、MPG-164/165/166、OC-047/048、Optiswiss-61、PL-26440、STAR-20、UNT-002、VSA-071、WP249/252、ZY-77。所有二维表 sheet 数量合计 == PI 总量，逐行一对一或聚合差额均为 0。
+- 金额不一致 1 单（LA-722）：真实发票错误被抓出——R15 `1382×1.6=2211.2` 票面只填 200，Total 填 800 与逐行和 4665.5 差 3865.5；备注含「400 弯要改成 425 弯」等降级说明，图片 8 张已列出。
+- 无 PI 2：E20261116、对照表目录（预期）。
+- 品名不一致/需预处理：0（全部有二维表的包均核对通过）。
+
+### 边界
+- 分层对齐只保证「数量维度」一致：一对一精确 + 剩余聚合；聚合行在中间表标注 `match=聚合`，品名取 PI 原文。若要逐 sheet 精确到品名，需业务补充品名映射或人工看备注。
+- 图片备注仅列来源与张数，不强行 OCR；聊天截图可由 `--preprocess` 的 docproc 层 OCR 成规格补充。
+
+---
+
+## [2.2.1] — 2026-12-03
+
+新增**二维表优先核对路径**：当包内二维表（780）各 sheet 的数量合计与 PI 总量一致时，直接用「二维表 sheet ↔ PI 行」按数量指纹逐行配对核对，品名/单价/金额取 PI 行，算法为「候选最少优先 + 回溯精确覆盖」（1~3 个 sheet 数量之和对应一条 PI 行）。
+
+### 新增
+- `python/hko_audit/merge_first.py`：`find_merge_files` / `parse_merge`（读 R3 订单号、R5 直径+单位+数量）/ `_pair_by_qty`（精确覆盖配对）/ `try_merge_first`。配对成功时结果标注「PO来源(二维表数量 ↔ PI 行，数量指纹配对)」，不再依赖原始 PO 的 OCR 逐行解析。
+- `main.py` 在 PI 解析后插入 merge-first 早退分支；`manifest` 增加 `merge_first` 字段（含配对明细）；`.batch/report_status.py` 同步。
+
+### 实测
+- OPT-102：13 个二维表 sheet ↔ 13 条 PI 行逐行配对，数量 445=445、金额 4104.45 一致，状态 OK（此前 OCR 路径数量对不上）。
+- 全量 25 包回归：OK 18 单（含 EU×2、EU-1082×2、OPT-102、JZO-170、LBR-166、MPG-164、OC-047/048、Optiswiss-61、PL-26440、UNT-002、ZY-77、HLIN-287 等），品名不一致 3（SOLO-150/STAR-20/VSA-071，数量金额均对上，回退原 PO 路径），需预处理 4（LA-722/MPG-165×2/MPG-166），无 PI 1（E20261116）。
+
+### 边界
+- 多对多聚合（如 SOLO-150 一行 32550 对应多个 sheet、MPG-165 8 sheet 对 38 PI 行）数量指纹无法安全消歧，本版回退原路径，不强行配对，避免错配。
+
+---
+
+## [2.2] — 2026-12-03
+
+新增**文档处理层**：把脏输入（PDF/图片/微信截图）规整成 PO 行，再交给核对层。业务电脑零 pip、CPU 即可（核显也能跑）。
+
+### 新增
+- **OCR 依赖零 pip 自举**：`python/_vendor_ocr/` 随包打包 RapidOCR + ONNXRuntime + OpenCV + NumPy + PyMuPDF（约 321 MB，纯 CPU）。`bootstrap.py --doctor` 现在同时报告 Excel 与 OCR 依赖状态。
+- **`docproc.py` 文档处理层**：PDF 文本层优先（PyMuPDF `get_text`），无文本层才 OCR（RapidOCR）；OCR 结果按文本框中心 y 聚类成行、行内按 x 排序，还原表格结构；从行里抽「品名 + 光度 + 数量」，套现有品名/光度规则。微信聊天截图（销售沟通/规格确认）标记为 `ocr-chat`，只作规格补充，不产出参与核对的 PO 行。
+- **`--preprocess` 一键开关**：`run_audit.py` / `batch_audit.py` 加 `--preprocess`，先规整再核对；单独规整用 `run_docproc.py <包>`。规整产物写入 `输出目录/规整文档/规整PO.csv` + `.json`（业务可先人工过目）。文档处理层产出的 PO 在结果里标注「PO来源(文档处理层规整)」。
+- 输入契约与工具选型见 [document-processing](skill/order-audit/references/document-processing.md)。
+
+### 实测
+- OPT-102 扫描 PDF：RapidOCR 逐页 OCR，规整出约 120 条明细行（含折射率/光度/数量），表头与地址行已过滤。端到端 `--preprocess` 跑通。
+- STAR-20 / LBR-166 / OC-047 的「销售沟通.docx」截图：识别为聊天规格补充，不误当 PO 行。
+- 能力边界：矩阵光度表的行列关系 OCR 只认字、丢列对应，仍需规整模板或人工确认（见参考文档）。
+
+---
+
+## [2.1] — 2026-12-03
+
+业务老师两条新口径：报告简化 + 核对源改为原始客户 PO。
+
+### 变更
+- **核对报告 5 列**：`build-report.ps1` 下半部分由 6 列改为 5 列「订单编号 / 检测环节 / 问题描述（说人话）/ 原单表述 / 二维表表述（或应表述为）」。删掉「位置」列；问题描述把技术化的 Detail 翻成短句（如"小计写 60，明细加起来是 100，对不上（差 40）"）。
+- **原始客户 PO 优先**：Python 引擎 PO 源改为 PO_RAW 优先，读不了才用业务员转写 PO.C 兜底，结果里标注「PO来源(业务转写PO.C，非原始PO)」。修正 classify：命名带「整理/转格式/导单/Stock Lens order」才算 PO.C；普通 Pedido/订单/原始 PO 算 PO_RAW；带「对照」的列表 sheet 归 MAPPING；「- 副本」去重同步到解析列表。
+- **PL 不再降级顶替 PI**：没有正式 PI/CI 时价格不核对，PL 装箱单直接忽略（原 Python 引擎 PI→PL 降级已移除；PowerShell 引擎本就无 PL 降级）。
+- 同步更新 SKILL.md / regular-doc-format.md / 版本号 → 2.1。
+
+### 实测（泛化测试集 25 包）
+- OK 7 单：EU×2、EU-1082×2、HLIN-287、UNT-002、PL-26440。
+- 数量金额对上、仅品名未匹配：DI-482、SOLO-150、OC-047、VSA-071、WP249、WP252。
+- 需预处理（矩阵订货单本版未展平）：OPT-102、JZO-170、LA-722、LBR-166、MPG-164/165/166、OC-048、ZY-77。
+- 其他：STAR-20、Optiswiss-61 数量不一致；E20261116 无 PI。
+
+---
+
+## [2.0] — 2026-12-03
+
+泛化集适配：新增 Python 核对层（`python/`，零 pip，依赖随包在 `python/_vendor/`），与原有两条 PowerShell 路线并存。
+
+### 新增
+- **Python 核对路线**：读规整文档（列表型 PO + PI + 对照表），按 Shipment 拆单、逐行核对数量/小计/总价（容差 0.02），输出 `audit_result.json` + 仿二维表 `核对中间表.xlsx`（含文件识别清单 sheet）。入口 `python/bootstrap.py --doctor` / `run_audit.py` / `batch_audit.py`。
+- **文件角色识别**：内容签名 + 文件名加权，把包内文件分为 PO/PO.C/PI/PL/MAPPING/MERGE/DROP；脏输入（矩阵订货单、微信截图、网页另存、PDF）输出 `需预处理（文档处理层）`，不硬解析。
+- **PO 解析增强**：列表型多表头别名（中英文）、按 Shipment 分组、sheet 级去重（Exported/PO3538 等重复排版只算一次）、装箱单「片数 ÷2 → 副数」；OC 现货订单矩阵展平（片数÷2）。
+- **PI 解析增强**：中英文表头（型号描述/数量（副）/单价（元/副）/金额）、运费/折扣调整项单列（如 UNT-002 Air Freight 827 不再误报金额不一致）。
+- **品名匹配四级兜底**：对照表硬映射 → 归一化相等 → 相似度≥0.82 → 数量指纹（处理 CEFIR/SV 缩写等无法语意识别的行）。
+- 输入契约文档 [regular-doc-format](skill/order-audit/references/regular-doc-format.md)。
+
+### 实测（泛化测试集 25 包）
+- 数量/金额完全一致：EU×2、EU-1082×2、HLIN-287、UNT-002、PL-26440（共 7 单 OK）。
+- 数量金额对上、仅品名未匹配（数量指纹兜底后仍有个位数行需人工确认）：DI-482、SOLO-150、OC-047、VSA-071、WP249、WP252。
+- 需预处理（矩阵订货单本版未展平）：OPT-102、JZO-170、LA-722、LBR-166、MPG-164/165/166、OC-048、ZY-77。
+- 其他：STAR-20、Optiswiss-61 数量不一致；E20261116 无 PI 无法核价。
+
+---
+
 ## [1.1] — 2026-12-03
 
 首次发布到 GitHub（本仓库）。在 1.0 基础上的增强：

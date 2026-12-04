@@ -3,7 +3,8 @@ name: order-audit
 description: Audit optical lens orders from multiple customers via profiles by mapping product names across PO, internal task sheet (merge sheet) and PI/CI invoice, checking same product, quantity match and invoice price correctness. Use for 核价, 品名映射 or PI/PO/二维表 checks. Do not use to create invoices.
 ---
 
-> 版本：1.1（双路线命令；1.0 基础上新增 PO 极性驱动的镜像侧别检测、1 页极简报告、一键入口；RunId 含所有判定开关）
+> 版本：2.4（三段链式核对：A 客户PO→二维表、B 二维表→PI、C PO→PI 传递不单独核；三段各自独立出状态，脏 PO 降级标注不硬猜。两份报告加「环节与错误类型说明」sheet 共用 references/error-types.json；品名补⑥、其他挪⑦；HKO 干净集与泛化脏集统一为一条 Python 入口，PowerShell 冻结为 legacy 基线。继承 2.3 分层对齐多对多、备注/图片线索）
+> v1.1：双路线命令 + PO 极性镜像侧别 + 1 页极简报告 + 一键入口。
 
 # 订单三方核查（PO / 二维表 / 发票）
 
@@ -11,7 +12,55 @@ description: Audit optical lens orders from multiple customers via profiles by m
 
 标准表是**可选中间层**，不强制、不替代默认流程。需要从已填写的标准表 D 页核对 PI 时，使用 `scripts/standard-audit.ps1`，见 [standard-table](references/standard-table.md)。
 
-## 两条执行路线
+## 执行路线
+
+**统一入口 = Python 路线**：干净集（HKO）与泛化脏集用同一个 `run_audit.py <目录>`，按文件内容自动识别角色和脏件，不再让用户选路线。PowerShell 两条路线冻结为 legacy 基线（HKO 17/28 硬门槛回归时仍用），日常核对不再新用。
+
+### Python 核对路线（统一入口）
+
+读一个订单包目录（原始客户 PO + 二维表 + PI + 对照表），三段链式核对：
+
+| 段 | 核对 | 说明 |
+|---|---|---|
+| A | 客户 PO → 二维表 | 按 Shipment 分组做数量指纹（一份 PO 多分单时按数量找对应组）；PO 是脏件/截图/矩阵时**不硬猜**，标「需人工核对」并附备注/图片线索，或跑 `--preprocess` OCR |
+| B | 二维表 → PI | 分层对齐：一对一数量精确 + 剩余聚合，差额 0 即通过；逐行小计与票面合计核对（容差 0.02） |
+| C | PO → PI | 前两跳的传递结果，A+B 通过即隐含通过，暂不单独执行 |
+
+三段各自独立出状态（见 `audit_result.json` 的 `stages` 与中间表的「核对链」区），A 挂但 B 过能一眼分清是转单错还是出票错。
+
+**PL（装箱单）不再顶替 PI**：没有正式 PI/CI 时价格不核对，PL 直接忽略。
+原始 PO 读不了时才用业务员转写的 PO.C 兜底，结果明确标注「业务转写 PO.C，非原始 PO」。
+输入契约见 [regular-doc-format](references/regular-doc-format.md)。脏输入（PDF/图片/截图）
+先走**文档处理层**规整成 PO 行再核对，见 [document-processing](references/document-processing.md)：
+PDF 文本层优先、无文本层才 OCR；OCR 按坐标还原行；微信聊天截图只作规格补充，不产出 PO 行。
+
+**环境自检（业务电脑 workbuddy 用，零 pip）**：依赖已随 skill 打包在 `python/_vendor/`
+（Excel 解析）与 `python/_vendor_ocr/`（OCR/PDF：RapidOCR + PyMuPDF，CPU 即可，核显也能跑），
+无需安装 Python 包、无需配 PYTHONPATH。只要有一台装了 Python 3.8+ 的电脑即可。
+
+```powershell
+# 1) 检查环境（打印 openpyxl/xlrd/OCR 状态；缺依赖时给修复命令）
+python python/bootstrap.py --doctor
+
+# 2) 核对规整订单包（输出 audit_result.json + 核对中间表.xlsx）
+python python/run_audit.py "C:\orders\EU" -o "C:\orders\输出\EU" --root "C:\orders"
+
+# 3) 先跑文档处理层再核对（把包内 PDF/图片/截图规整成 PO 行）
+python python/run_audit.py "C:\orders\GW000965 OPT-102" -o "C:\orders\输出\OPT102" --root "C:\orders" --preprocess
+
+# 3b) 只单独规整文档（输出 规整文档/规整PO.csv + .json，业务可先人工过目）
+python python/run_docproc.py "C:\orders\STAR-20" -o "C:\orders\输出\STAR20_规整"
+
+# 4) 批量核对整个泛化集（同样支持 --preprocess）
+python python/batch_audit.py "C:\orders\泛化测试集" -o "C:\orders\输出\批量" --preprocess
+```
+
+`核对中间表.xlsx` 是仿参考二维表格式的只读参考件，含「文件识别清单」与「环节与错误类型说明」两张 sheet（**两份报告共用 `references/error-types.json` 同一套词表**），**不修改原始二维表**。
+数量单位按原单不换算；价格核对「数量 + 每行小计 + 总价」，容差 0.02。
+报错类型与环节 ①~⑦ 的含义见 `references/error-types.json`：①直径归类 ②光度正负 ③二维表填位 ④数量金额 ⑤需补充再跑 ⑥品名 ⑦其他。
+文档处理层的 OCR 能力边界：能认文字，但**矩阵光度表的行列关系**无法可靠还原（有二维表时优先用二维表核对，不必依赖 OCR）；无二维表的矩阵订单仍需规整模板或人工确认。
+
+### PowerShell 两条路线
 
 统一入口：`scripts/run-audit.ps1`。
 

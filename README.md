@@ -1,6 +1,6 @@
 # Conant Optical — 订单三方核查工具
 
-> 当前版本：**1.1**（2026-12-03） · 版本规则见 [版本说明.md](版本说明.md) · 逐次改动见 [CHANGELOG.md](CHANGELOG.md)
+> skill 版本：**2.4**（2026-12-04） · 版本规则见 [版本说明.md](版本说明.md) · 逐次改动见 [CHANGELOG.md](CHANGELOG.md)
 
 光学镜片订单的**三方核查**自动化脚本：把客户 PO、内部合并二维表、PI/CI 发票放在一起，只回答三件事——
 
@@ -16,7 +16,7 @@
 
 | 路径 | 说明 |
 |---|---|
-| `skill/order-audit/` | 可直接安装使用的 skill 包（SKILL.md + 脚本 + profiles + references + 对照基准） |
+| `skill/order-audit/` | 可直接安装使用的 skill 包（SKILL.md + 脚本 + profiles + references + python 统一入口 + 对照基准） |
 | `订单核对标准化空表.xlsx` | 标准表模板（空表） |
 | `README.md` / `CHANGELOG.md` / `版本说明.md` | 使用说明 / 修改记录 / 版本规则 |
 
@@ -28,15 +28,24 @@
 
 - **PowerShell 7**（`pwsh`）；Windows 下也可双击 `run-old.cmd` 等包装。
 - **Excel COM**（仅读 `.xls` 时需要；`.xlsx` 直接解 zip 读 XML，不需要 Excel）。
-- 无需 Python / Node；无第三方依赖。
+- 统一入口 `python/run_audit.py <订单目录>` 自带依赖（python 目录下的 `_vendor` / `_vendor_ocr`），干净集与脏集同一条路，无需另装第三方包。
+- PowerShell 路线为 legacy 基线，日常核对用 Python 统一入口。
 
 ---
 
 ## 快速开始
 
-### 最简单：给一个文件夹，直接出报告
+### 统一入口（推荐）：给一个订单包目录，直接出报告
 
-把要核的 PO / 二维表 / PI 放进一个文件夹，然后：
+每个订单单独一个子目录（含客户 PO + 二维表 + PI + 对照表），然后：
+
+```powershell
+python skill/order-audit/python/run_audit.py "C:\orders\EU-1076" -o "C:\orders\输出\EU-1076"
+```
+
+跑完在输出目录得到 `核对中间表.xlsx` + `audit_result.json`，三段核对链（A 客户PO→二维表 / B 二维表→PI / C PO→PI）各自独立出状态，报告含「环节与错误类型说明」sheet。原 PO 是脏件/截图时 A 段标「需人工核对」并附备注/图片线索，不硬猜；可加 `--preprocess` 跑内置 OCR。
+
+### legacy（PowerShell，冻结基线）
 
 ```powershell
 pwsh skill/order-audit/run.ps1 -Mode legacy -Root "C:\orders\这一批" -OutDir "C:\orders\输出"
