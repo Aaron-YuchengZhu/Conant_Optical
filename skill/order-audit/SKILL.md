@@ -3,7 +3,7 @@ name: order-audit
 description: Audit optical lens orders from multiple customers via profiles by mapping product names across PO, internal task sheet (merge sheet) and PI/CI invoice, checking same product, quantity match and invoice price correctness. Use for 核价, 品名映射 or PI/PO/二维表 checks. Do not use to create invoices.
 ---
 
-> 版本：2.4（三段链式核对：A 客户PO→二维表、B 二维表→PI、C PO→PI 传递不单独核；三段各自独立出状态，脏 PO 降级标注不硬猜。环节与错误类型说明放在表格下方（不再单独 sheet），共用 references/error-types.json；品名补⑥、其他挪⑦；HKO 干净集与泛化脏集统一为一条 Python 入口，PowerShell 冻结为 legacy 基线。继承 2.3 分层对齐多对多、备注/图片线索）
+> 版本：2.4（三段链式核对：A 客户PO→二维表、B 二维表→PI、C PO→PI 传递不单独核；三段各自独立出状态，脏 PO 降级标注不硬猜。问题环节写 A环节/B环节+描述（不暴露报错编号），表格不再渲染说明；HKO 干净集与泛化脏集统一为一条 Python 入口，PowerShell 冻结为 legacy 基线。继承 2.3 分层对齐多对多、备注/图片线索）
 > v1.1：双路线命令 + PO 极性镜像侧别 + 1 页极简报告 + 一键入口。
 
 # 订单三方核查（PO / 二维表 / 发票）
@@ -55,9 +55,9 @@ python python/run_docproc.py "C:\orders\STAR-20" -o "C:\orders\输出\STAR20_规
 python python/batch_audit.py "C:\orders\泛化测试集" -o "C:\orders\输出\批量" --preprocess
 ```
 
-`核对中间表.xlsx` 是仿参考二维表格式的只读参考件，含「文件识别清单」sheet，**不修改原始二维表**。核对报告（PowerShell/P698 统一出口）的问题表格下方附「环节与错误类型说明」，共用 `references/error-types.json` 词表。
+`核对中间表.xlsx` 是仿参考二维表格式的只读参考件，含「文件识别清单」sheet，**不修改原始二维表**。核对报告（PowerShell/P698 统一出口）问题环节写「A环节/B环节 + 描述」，不暴露报错编号，表格下方不再渲染说明。
 数量单位按原单不换算；价格核对「数量 + 每行小计 + 总价」，容差 0.02。
-报错类型与环节 ①~⑦ 的含义见 `references/error-types.json`：①直径归类 ②光度正负 ③二维表填位 ④数量金额 ⑤需补充再跑 ⑥品名 ⑦其他。
+报错类型词表见 `references/error-types.json`（仅供内部参考，报告不再渲染）：①直径归类 ②光度正负 ③二维表填位 ④数量金额 ⑤需补充再跑 ⑥品名 ⑦其他。
 文档处理层的 OCR 能力边界：能认文字，但**矩阵光度表的行列关系**无法可靠还原（有二维表时优先用二维表核对，不必依赖 OCR）；无二维表的矩阵订单仍需规整模板或人工确认。
 
 ### PowerShell 两条路线
@@ -131,7 +131,7 @@ PO 模板：SPH/CYL 矩阵型（行 SPH、列 CYL、底部 `SUB` 合计）、Dia
   2. 需人工复核的订单，无异议回复「确认无误」，需改直接说明；
   3. 确认清单表（`# | 订单号 | 结论 | 处理选择：确认无误 / 需改单 / 需补材料`），业务复制编号回一句即可。
 
-**Excel 1 页**（`build-report.ps1`）：开头「运行情况」一行（共 N 单 / 有问题 N 单 / 需人工复核 N 单——需人工复核含模糊映射、按规则不一定对错、缺单据，需人工决断），紧接着问题清单，列＝订单号 / 核对环节 / 问题 / 应为 / 实际 / 位置（哪个表 / 哪个 sheet / A1A2 单元格，订单号不重复、不塞长文件名）。按业务员核对流程分组：① 直径归类 → ② 光度正负（该为-填成+、该为+填成-）→ ③ 二维表填位 → ④ 数量金额（应为X实为Y）→ ⑤ 需补充再跑。长文本自动换行，行高自适应。→ [report-output](references/report-output.md)
+**Excel 1 页**（`build-report.ps1`）：开头「运行情况」一行（共 N 单 / 有问题 N 单 / 需人工复核 N 单——需人工复核含模糊映射、按规则不一定对错、缺单据，需人工决断），紧接着问题清单，列＝订单号 / 核对环节 / 问题 / 应为 / 实际 / 位置（哪个表 / 哪个 sheet / A1A2 单元格，订单号不重复、不塞长文件名）。按业务员核对流程分组：A环节（客户PO→二维表）与 B环节（二维表→PI），环节名直接写「A环节 直径归类」「B环节 数量金额」这类，不写报错编号。长文本自动换行，行高自适应。→ [report-output](references/report-output.md)
 
 ## 边界
 
