@@ -132,6 +132,9 @@ def parse_invoice(path, is_pl_fallback=False):
         # 订单抬头行（如 EU-1076(120494588)(C520001060) Dallas DC）没有数量，已被过滤
         price = _num(row[pcol]) if pcol is not None and pcol < len(row) else None
         amount = _num(row[acol]) if acol is not None and acol < len(row) else None
+        # ponytail: 票面金额是公式且无缓存时读到 0；qty/单价是明值，直接按行算回退
+        if not amount and qty and price is not None:
+            amount = round(qty * price, 2)
         inv.lines.append(Line(
             raw_name=desc,
             name=desc,
@@ -143,10 +146,14 @@ def parse_invoice(path, is_pl_fallback=False):
 
     if inv.total_qty is None:
         inv.total_qty = sum(l.qty for l in inv.lines)
-    if inv.total_amount is None:
+    # ponytail: 票面合计是公式且无缓存时读到 0；用逐行金额重算
+    if not inv.total_amount:
         amts = [l.amount for l in inv.lines if l.amount is not None]
         if amts:
-            inv.total_amount = sum(amts)
+            inv.total_amount = round(sum(amts), 2)
+    # ponytail: 同上，Total 数量缓存为 0 时用逐行数量重算
+    if not inv.total_qty:
+        inv.total_qty = sum(l.qty for l in inv.lines)
     return inv
 
 
