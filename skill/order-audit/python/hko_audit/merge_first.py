@@ -66,6 +66,9 @@ def parse_merge(path):
     for sname, rows in sheets.items():
         if not rows or sname.strip().lower() in ('sheet1', 'data', '数据', '说明'):
             continue
+        # 「每套数量」等辅助页是主表的分解说明（1703=131×13），同一批货，不能再加一遍
+        if '每套数量' in sname or '每套' in sname:
+            continue
         if '有度片任务单' not in ' '.join(cell_text(v) for row in rows[:3] for v in row):
             continue
         name = ''
@@ -230,18 +233,12 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
         return None, meta
 
     # 每个 PI 找数量合计相符的二维表分组（一包多 PI 时各取一张）。
-    # 多张 PI 可能是同一批货的 CI+PI 副本（数量相同）——只取一张，避免第二张抢不到表。
-    # 某张 PI 合计对不上时跳过它（不是整个包失败），只要有一张配上就接管。
+    # 片数相同不等于副本——35 片可能是两个不同订单（单价/金额都不同），
+    # 各张 PI 按订单号认领自己那张二维表，绝不按片数去重跳过。
     used_groups = set()
-    seen_totals = set()
     results = []
     pair_log = []
     for iv in invoices:
-        # 去重：同数量合计视为同一批货（CI/PI 副本），只处理第一张
-        tk = round(iv.total_qty or 0, 4)
-        if tk in seen_totals:
-            continue
-        seen_totals.add(tk)
         chosen = None
         for gi, (mf, rows) in enumerate(groups):
             if gi in used_groups:
