@@ -249,16 +249,16 @@ foreach ($o in $orders) {
     $xs = @($xs | Sort-Object @{ Expression = { $f = FlowOf $_; $idx = [array]::IndexOf($flowList, $f); if ($idx -lt 0) { 99 } else { $idx } } })
     foreach ($x in $xs) {
         $d = Describe $x
-        $dataRows += ,@{ Cells = @($o.Order, (FlowOf $x), "$($d.Human)", "$($d.Orig)", "$($d.Two)") }
+        $dataRows += ,@{ Cells = @($o.Order, (FlowOf $x), "$($d.Human)", "$($d.Orig)", "$($d.Two)", (ShortLoc $x)) }
     }
 }
 if (-not $dataRows.Count) {
-    $dataRows += ,@{ Cells = @('（全部通过，无问题）', '', '', '', '') }
+    $dataRows += ,@{ Cells = @('（全部通过，无问题）', '', '', '', '', '') }
 }
 
 $sheet = @{ Name = '核对报告'; HeadRows = $headRows; Rows = $dataRows
-    Headers = @('订单编号', '检测环节', '问题描述', '原单表述', '二维表表述（或应表述为）')
-    Widths = @(22, 15, 40, 42, 46); ColStyles = @(5, 5, 5, 5, 5) }
+    Headers = @('订单号', '问题环节', '问题', '原单显示', '应显示', '问题文件名')
+    Widths = @(22, 18, 40, 42, 42, 30); ColStyles = @(5, 5, 5, 5, 5, 5) }
 $legendSheet = @{ Name = '环节与错误类型说明'; Headers = @('类别', '名称', '含义 / 涉及问题'); Rows = $legendRows }
 
 # ---------------- 写 XLSX ----------------
