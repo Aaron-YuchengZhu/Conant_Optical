@@ -12,34 +12,6 @@ def write_json(results, out_dir, filename='audit_result.json'):
     return path
 
 
-def _load_legend():
-    """环节与错误类型说明——与 PowerShell 报告共用 references/error-types.json。"""
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))), 'references', 'error-types.json')
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            return [tuple(x) for x in json.load(f)]
-    except Exception:
-        return []
-
-
-def _write_legend_sheet(wb, hdr_fill, hdr_font, border):
-    ws = wb.create_sheet('环节与错误类型说明')
-    ws.append(['类别', '名称', '含义 / 涉及问题'])
-    for c in range(1, 4):
-        cell = ws.cell(1, c)
-        cell.fill = hdr_fill
-        cell.font = hdr_font
-        cell.border = border
-    for row in _load_legend():
-        ws.append(list(row))
-        for c in range(1, 4):
-            ws.cell(ws.max_row, c).border = border
-    for col, w in zip('ABC', (12, 20, 90)):
-        ws.column_dimensions[col].width = w
-    ws.freeze_panes = 'A2'
-    return ws
-
 
 def _fmt(v):
     if v is None:
@@ -131,9 +103,6 @@ def write_merge_style(results, out_dir, manifest=None, filename='核对中间表
         for i, w in enumerate([50, 12, 10, 40, 12], 1):
             ws.column_dimensions[chr(64 + i)].width = w
         ws.freeze_panes = 'A2'
-
-    # 环节与错误类型说明 sheet（与 PowerShell 报告同一套词表）
-    _write_legend_sheet(wb, hdr_fill, hdr_font, border)
 
     wb.save(path)
     return path

@@ -329,6 +329,29 @@ foreach ($r in $sh.Rows) {
     [void]$sb.Append('</row>')
 }
 $lastDataRow = $rowNum
+
+# ---- 表格下方追加「环节与错误类型说明」（不再单独 sheet） ----
+$rowNum += 2
+$rowNum++
+[void]$sb.Append("<row r=""$rowNum"" ht=""24"" customHeight=""1""><c r=""A$rowNum"" s=""7"" t=""inlineStr""><is><t>环节与错误类型说明</t></is></c></row>")
+$merges += 'A' + $rowNum + ':' + $lastCol + $rowNum
+$rowNum++
+[void]$sb.Append("<row r=""$rowNum"" ht=""24"" customHeight=""1"">")
+for ($c = 0; $c -lt $legendSheet.Headers.Count; $c++) {
+    [void]$sb.Append("<c r=""$((ColLetter ($c+1))+$rowNum)"" s=""1"" t=""inlineStr""><is><t>" + (Esc $legendSheet.Headers[$c]) + '</t></is></c>')
+}
+[void]$sb.Append('</row>')
+foreach ($lr in $legendSheet.Rows) {
+    $rowNum++
+    [void]$sb.Append("<row r=""$rowNum"">")
+    for ($c = 0; $c -lt 3; $c++) {
+        $v = $lr[$c]
+        if ($null -eq $v -or "$v" -eq '') { [void]$sb.Append("<c r=""$((ColLetter ($c+1))+$rowNum)"" s=""5""/>"); continue }
+        [void]$sb.Append("<c r=""$((ColLetter ($c+1))+$rowNum)"" s=""5"" t=""inlineStr""><is><t xml:space=""preserve"">" + (Esc ([string]$v)) + '</t></is></c>')
+    }
+    [void]$sb.Append('</row>')
+}
+
 [void]$sb.Append('</sheetData>')
 if ($lastDataRow -gt $headerRow) {
     [void]$sb.Append("<autoFilter ref=""A$headerRow`:$lastCol$lastDataRow""/>")
@@ -341,47 +364,18 @@ if ($merges.Count) {
 [void]$sb.Append('</worksheet>')
 Write-Xml (Join-Path $tmp 'xl\worksheets\sheet1.xml') $sb.ToString()
 
-# ---- sheet2: 环节与错误类型说明（与 Python 中间表同源） ----
-$sb2 = New-Object System.Text.StringBuilder
-[void]$sb2.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
-[void]$sb2.Append('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>')
-[void]$sb2.Append('<col min="1" max="1" width="12" customWidth="1"/><col min="2" max="2" width="20" customWidth="1"/><col min="3" max="3" width="90" customWidth="1"/></cols><sheetData>')
-$lr = 0
-$lr++
-[void]$sb2.Append("<row r=""$lr"" ht=""24"" customHeight=""1"">")
-for ($c = 0; $c -lt $legendSheet.Headers.Count; $c++) {
-    [void]$sb2.Append("<c r=""$((ColLetter ($c+1))+$lr)"" s=""1"" t=""inlineStr""><is><t>" + (Esc $legendSheet.Headers[$c]) + '</t></is></c>')
-}
-[void]$sb2.Append('</row>')
-foreach ($row in $legendSheet.Rows) {
-    $lr++
-    [void]$sb2.Append("<row r=""$lr"">")
-    $cells = @($row[0], $row[1], $row[2])
-    for ($c = 0; $c -lt $cells.Count; $c++) {
-        $v = $cells[$c]
-        if ($null -eq $v -or "$v" -eq '') { [void]$sb2.Append("<c r=""$((ColLetter ($c+1))+$lr)"" s=""5""/>"); continue }
-        [void]$sb2.Append("<c r=""$((ColLetter ($c+1))+$lr)"" s=""5"" t=""inlineStr""><is><t xml:space=""preserve"">" + (Esc ([string]$v)) + '</t></is></c>')
-    }
-    [void]$sb2.Append('</row>')
-}
-[void]$sb2.Append('</sheetData></worksheet>')
-Write-Xml (Join-Path $tmp 'xl\\worksheets\\sheet2.xml') $sb2.ToString()
-
 $ct = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
-$ct += '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
-$ct += '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
+$ct += '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
 Write-Xml (Join-Path $tmp '[Content_Types].xml') $ct
 Write-Xml (Join-Path $tmp '_rels\.rels') '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
 
 $wb = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
-$wb += "<sheet name=""$(Esc $sheet.Name)"" sheetId=""1"" r:id=""rId1""/>"
-$wb += "<sheet name=""$(Esc $legendSheet.Name)"" sheetId=""2"" r:id=""rId3""/></sheets></workbook>"
+$wb += "<sheet name=""$(Esc $sheet.Name)"" sheetId=""1"" r:id=""rId1""/></sheets></workbook>"
 Write-Xml (Join-Path $tmp 'xl\workbook.xml') $wb
 
 $rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
 $rels += '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
-$rels += '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
-$rels += '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>'
+$rels += '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'
 Write-Xml (Join-Path $tmp 'xl\_rels\workbook.xml.rels') $rels
 
 $styles = @'
