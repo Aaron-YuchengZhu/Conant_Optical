@@ -3,7 +3,9 @@ name: order-audit
 description: Audit optical lens orders from multiple customers via profiles by mapping product names across PO, internal task sheet (merge sheet) and PI/CI invoice, checking same product, quantity match and invoice price correctness. Use for 核价, 品名映射 or PI/PO/二维表 checks. Do not use to create invoices.
 ---
 
-> 版本：2.5.5（阶段 3 保真度补丁：镜像区位置列补文件名前缀、3.3/3.4 证据文案与 legacy 逐字节对齐、PO/PI 合计来源差异按 legacy 口径出条；28/32 逐字节零漂移，legacy 双门槛 1/12 复跑通过）
+> 版本：2.6.0（全 Python 迁移收口：PowerShell 路线退役——`app/scripts/*.ps1` 与 `run*.ps1/.cmd` 全部移入 `archive/deprecated/scripts/`，交付包不含任何 .ps1 运行依赖；统一入口 `app/router.py` 两路皆 Python——standard 路 `python/standard_audit.py`（standard-audit.ps1 786 行全量移植，与 ps1 双引擎在同样例 Summary 八项/Issues/Matches 逐项一致）、legacy 路 `python/run_audit.py`；Python 3.8+ 零 pip（`python/_vendor/` 随包），无 Excel COM、无 pwsh；全新目录解压 bootstrap --doctor 4/4，28/32 硬门槛 Issues 1/12 逐字节零漂移）
+>
+> 2.5.5（阶段 3 保真度补丁：镜像区位置列补文件名前缀、3.3/3.4 证据文案与 legacy 逐字节对齐、PO/PI 合计来源差异按 legacy 口径出条；28/32 逐字节零漂移，legacy 双门槛 1/12 复跑通过）
 > 2.5.4（全 Python 迁移·阶段 3：三条 legacy 独有光度规则进 Python 线——3.2 PO 极性→镜像侧别（po_polarity：PO 全负=minus 片数应填左臂/全正=plus 填右臂，混合/无矩阵不硬判，实况 HKO PO 是 SPH 负×CYL 正交叉 mixed 不触发）；3.3 光度列符号异常（check_header_gradient 负→0→正梯度校验，默认镜像模板抑制，--strict-power-layout 审计所有表头并记入 manifest）；3.4 小计与明细光度错位（同列小计有值明细空+明细有值小计空，legacy 同文案同位置）。28/32 报告与 legacy 基线逐字节一致（正常数据零误报），构造副本三条规则验收全过，legacy 双门槛零漂移）
 >
 > 2.5.3（全 Python 迁移·阶段 2：数量/价格勾稽进 Python 线——新增 `qtycheck.py` 完整移植 legacy Get-SheetQty 三重校验（SUB 小计行/数量标签/明细矩阵逐列求和，含 5000 单列上限与镜像对配对）+ 双光矩阵 PO 逐格（ADD/Base 编码 202→200）+ Describe 数量文案正则；价格勾稽换 Convert-Num 数字解析（逗号小数 `2,50`）并出「PI发票金额实为X应为Y」硬判定；订单号回退二维表所在子文件夹名。32 单 12 行与 legacy 基线逐字节一致（含 4 条数量 issue），28 单逐字节一致，泛化 LA-722 金额 800/4665.5 复现，双门槛零漂移）
@@ -18,19 +20,19 @@ description: Audit optical lens orders from multiple customers via profiles by m
 
 对同一订单的三份单据做核对：客户 PO、内部合并二维表、PI/CI 发票。只回答三件事——**是不是同一个产品、二维表数量是否等于来源单据、发票金额算得对不对**。
 
-标准表是**可选中间层**，不强制、不替代默认流程。需要从已填写的标准表 D 页核对 PI 时，使用 `scripts/standard-audit.ps1`，见 [standard-table](references/standard-table.md)。
+标准表是**可选中间层**，不强制、不替代默认流程。需要从已填写的标准表 D 页核对 PI 时，使用 `python/standard_audit.py`，见 [standard-table](references/standard-table.md)。
 
 ## 执行路线
 
-**统一入口 = `app/router.py`（2.5.0）**：按输入自动选路，两路都只交付同一份 6 列单页 `核对报告.xlsx`。
+**统一入口 = `app/router.py`（2.6.0，全 Python）**：按输入自动选路，两路都只交付同一份 6 列单页 `核对报告.xlsx`。
 
 ```bash
 python app/router.py <订单包目录> -o <输出目录> [--mapping 对照表.xlsx]
 ```
 
-选路规则：① 已填写标准表 → legacy `-Mode standard`；② 规整 HKO 批量（≥2 张合并二维表）→ legacy `-Mode legacy`（需 `--mapping` 指向客户品名对照表）；③ 有原始 PO 的单包 → Python `run_audit.py`。legacy 报告从 `out/legacy/` 复制到 `out/` 根，standard 结果转成同格式，交付位置统一。
+选路规则：① 已填写标准表 → `python/standard_audit.py`（标准表 D 页 vs PI）；② 规整 HKO 批量（≥2 张合并二维表）→ `python/run_audit.py`（需 `--mapping` 指向客户品名对照表）；③ 有原始 PO 的单包 → `python/run_audit.py`。两路结果都转成同格式交付到 `out/` 根，交付位置统一。
 
-旧入口 `run_audit.py <目录>` 仍可用（强制 Python 线），默认已改为输出 `核对报告.xlsx`，`--keep-intermediate` 才保留中间表。PowerShell 两条路线冻结为 legacy 基线（HKO 28/32 硬门槛回归用）。
+旧入口 `run_audit.py <目录>` 仍可用（强制 legacy 判定线），默认输出 `核对报告.xlsx`，`--keep-intermediate` 才保留中间表。PowerShell 两条路线已于 2.6.0 退役，脚本存档在 `archive/deprecated/scripts/`（仅供考古，不再参与运行）；HKO 28/32 硬门槛回归由 Python 线承担。
 
 基线机制（2.5.1 起 Python 线同口径）：首次运行在输出目录建 `audit_baseline.json`（逐文件 SHA256），此后每次比对——文件删除/SHA 变化出「文件变动」（需确认，带文件名+前后哈希），新增文件只记说明不计异常；确认改动预期后 `--accept-baseline` 重建。`--mapping <对照表>` 显式指定品名对照表并启用对照表基准比对（换表自动跳过，`--accept-mapping-baseline` 重建；默认指纹文件与 legacy 共用 `app/mapping.baseline.sha256`，测试可用 `--mapping-baseline <path>` 隔离）。同一订单多张 PI →「单据重复」；无 PI 单 → 不报价格错，报「缺 PI/CI 发票，数量和金额未核；请补发票或确认本单不出 PI」。
 
@@ -96,51 +98,47 @@ python python/bootstrap.py --doctor
 
 **版本匹配**：OCR 包里的 numpy/onnxruntime/cv2 是编译型，按目标电脑的 Python 版本准备（当前包为 Python 3.13 / Windows 64 位）。换 Python 版本就重新解压对应版本的 OCR 包。设好环境变量后 `--preprocess` / `run_docproc.py` 即可用。
 
-### PowerShell 两条路线
+### 标准表路线（Python）
 
-统一入口：`scripts/run-audit.ps1`。
+统一入口：`python/python/standard_audit.py`（2.6.0 起为 standard-audit.ps1 的全量 Python 移植，双引擎已逐项对齐）。
 
-| 路线 | 输入 | 核对内容 | 命令模式 |
-|---|---|---|---|
-| 老路线 | PO + 合并二维表 + PI/CI | 品名映射、二维表 vs PO 数量、PI 金额勾稽 | `-Mode legacy` / `old` |
-| 标准表路线 | 已填写标准表 D 页 + PI | 标准表产品汇总 vs PI 数量、PI 金额勾稽 | `-Mode standard` |
+```bash
+# 标准表 D 页 vs PI
+python python/standard_audit.py --standard "C:\orders\标准表.xlsx" --pi "C:\orders\PI.xlsx" -o "C:\orders\输出\标准表"
 
-需要同一批数据两条路线都跑并生成对照摘要时，用 `-Mode compare`。
+# router 自动选路（包内有标准表即走此路）
+python python/router.py "C:\orders\EU" -o "C:\orders\输出"
+```
 
 ## 运行纪律（优先级最高）
 
-1. **每次必须现场重跑** `scripts/audit.ps1` + `scripts/build-report.ps1`。禁止复用上次的 JSON / 报告 / "上次已经核对过"。
+1. **每次必须现场重跑** `python/python/run_audit.py`（或统一入口 `router.py`）。禁止复用上次的 JSON / 报告 / "上次已经核对过"。
 2. 即使文件名、订单号、修改时间都没变也要重跑，只有内容 hash 能证明文件没动。
-3. 回答必须报本次 **RunId**（`Meta.RunId`）。RunId = 输入文件哈希 + 对照表哈希 + 脚本版本 + **脚本自身 SHA256** + **判定开关**（`-StrictPowerLayout` 等），改脚本或改口径都必变；`-OrderPattern` 只是筛选范围，不进哈希。
-4. **基准默认绝不自动更新**：`audit_baseline.json`（文件）与 `mapping.baseline.sha256`（对照表）只有显式 `-AcceptBaseline` / `-AcceptMappingBaseline` 才重建，且必须先经业务确认。
+3. 回答必须报本次 **RunId**（`Meta.RunId`）。RunId = 输入文件哈希 + 对照表哈希 + 脚本版本 + **脚本自身 SHA256** + **判定开关**（`--strict-power-layout` 等），改脚本或改口径都必变；订单筛选参数只是筛选范围，不进哈希。
+4. **基准默认绝不自动更新**：`audit_baseline.json`（文件）与 `mapping.baseline.sha256`（对照表）只有显式 `--accept-baseline` / `--accept-mapping-baseline` 才重建，且必须先经业务确认。
 5. **不改业务原始文件**，只读原件、另存结果。
 6. **缺文件要报，但「本来就没有 PI」不算缺件**：manifest 里没写 `PI` = 本单不出 PI，价格记 `未核对（本单无 PI）`；写了 `PI` 却找不到才算缺件。PO / 二维表缺失照报。
 
 ## 快速开始
 
-```powershell
-# 老路线：PO + 二维表 + PI
-pwsh run.ps1 -Mode legacy -Root "C:\orders\EU" -Manifest "C:\orders\manifest.json" -OutDir "C:\orders\输出\老路线"
+```bash
+# legacy 判定线：PO + 合并二维表 + PI（批量 ≥2 张二维表自动选此路）
+python python/router.py "C:\orders\EU" -o "C:\orders\输出" --mapping "C:\orders\客户信息汇总（中英文对照）.xlsx"
 
-# 标准表路线：D 页 + PI
-pwsh run.ps1 -Mode standard -StandardTable "C:\orders\标准表.xlsx" -PI "C:\orders\PI.xlsx" -OutDir "C:\orders\输出\标准表"
-
-# 两条路线都跑，额外生成 comparison.md/json
-pwsh run.ps1 -Mode compare -Root "C:\orders\EU" -Manifest "C:\orders\manifest.json" -StandardTable "C:\orders\标准表.xlsx" -PI "C:\orders\PI.xlsx" -OutDir "C:\orders\输出\对比"
+# 标准表路线：标准表 D 页 + PI
+python python/standard_audit.py --standard "C:\orders\标准表.xlsx" --pi "C:\orders\PI.xlsx" -o "C:\orders\输出\标准表"
 ```
 
 **最简单用法（用户给测试文件或文件夹 → 直接出报告）**：把要核的 PO / 二维表 / PI 放进一个文件夹，然后
-```powershell
-pwsh run.ps1 -Mode legacy -Root "C:\orders\这一批" -OutDir "C:\orders\输出"
+```bash
+python python/router.py "C:\orders\这一批" -o "C:\orders\输出"
 ```
-即可在该目录下得到 `legacy\核对报告.xlsx`（一页：运行情况 + 问题清单），无需手工分步。`-Root` 既可以是单文件所在目录，也可以是含多单的文件夹；缺对照表时本单品名记「待确认」，不影响其余核对。
+即可在该目录下得到 `核对报告.xlsx`（一页：运行情况 + 问题清单），无需手工分步。输入既可以是单文件所在目录，也可以是含多单的文件夹；缺对照表时本单品名记「待确认」，不影响其余核对。
 
-Windows 下也可直接双击/调用命令包装：`run-old.cmd`、`run-standard.cmd`、`run-compare.cmd`，参数与 `run.ps1` 相同。
+批跑脚本属于工作区运维工具，不随本 skill 包发布；skill 包核心是统一入口 `router.py` 与两路引擎 `run_audit.py` / `standard_audit.py`（报告生成已内置，无需单独脚本）。
 
-批跑脚本属于工作区运维工具，不随本 skill 包发布；skill 包核心是上面的统一入口，以及它调用的 `audit.ps1` / `build-report.ps1` / `standard-audit.ps1`。
-
-参数：`-Root` 数据目录（分目录加 `-Recurse`）、`-Manifest` 整理清单、`-Mapping` 对照表、`-U8Mapping`+`-CustomerCode` 无专属对照表时用 U8 总表、`-Out` 输出 JSON。
-**默认不传 `-OrderPattern`**；确需限定订单段时才传，且结果里会写明「本次仅检查了哪些段，其余文件未纳入核对」。
+常用参数（`run_audit.py`）：`<目录>` 数据目录（含子目录自动递归）、`--mapping` 对照表、`--u8-mapping` + `--customer-code` 无专属对照表时用 U8 总表、`-o` 输出目录。
+**默认不传订单筛选参数**；确需限定订单段时才传，且结果里会写明「本次仅检查了哪些段，其余文件未纳入核对」。
 
 ## 输入
 
@@ -151,8 +149,8 @@ PO 模板：SPH/CYL 矩阵型（行 SPH、列 CYL、底部 `SUB` 合计）、Dia
 ## 判定口径（细则见 references）
 
 - **品名**：精确 → 归一化 → 别名归一 → 去光度段 → 扩展签名 → 4 段签名 → 相似度。前 6 档算「已映射」，相似度档算「近似映射」（待确认）；无对照表/U8 记「未核对」。四方不一致报「品名复核」，只有二维表被改报「二维表品名」。→ [name-mapping](references/name-mapping.md)
-- **数量**：老路线唯一跨单据比对是「二维表合计 vs 来源单据（有 PO 用 PO）」。二维表内部小计 vs 明细不等 → 不一致；双光矩阵**逐格**比对；「每套数量」辅助页按品名+数量去重，不累加。另含两项独立语义检查：`光度列符号异常`、`小计与明细光度错位`。HKO 历史镜像模板默认只在有跨列错位证据时升级；全表头审计可显式传 `-StrictPowerLayout`。→ [quantity-matrix](references/quantity-matrix.md)
-- **价格**：老路线 `audit.ps1` 会收取发票中的折扣、运费、税等“有金额、无数量、无单价”的调整行，按 `Σ行金额 + Σ调整 ≈ 票面总额` 勾稽，容差 `0.02`；折扣/调整行不参与单行“数量×单价”自检。标准表路线 `standard-audit.ps1` 同样核对 PI 内部算术，但不做标准表与 PI 的逐项单价比对。结论只用 `一致 / 待确认 / 不一致 / 无法核价 / 未核对`。
+- **数量**：老路线唯一跨单据比对是「二维表合计 vs 来源单据（有 PO 用 PO）」。二维表内部小计 vs 明细不等 → 不一致；双光矩阵**逐格**比对；「每套数量」辅助页按品名+数量去重，不累加。另含两项独立语义检查：`光度列符号异常`、`小计与明细光度错位`。HKO 历史镜像模板默认只在有跨列错位证据时升级；全表头审计可显式传 `--strict-power-layout`。→ [quantity-matrix](references/quantity-matrix.md)
+- **价格**：legacy 线 `run_audit.py` 会收取发票中的折扣、运费、税等“有金额、无数量、无单价”的调整行，按 `Σ行金额 + Σ调整 ≈ 票面总额` 勾稽，容差 `0.02`；折扣/调整行不参与单行“数量×单价”自检。标准表路线 `standard_audit.py` 同样核对 PI 内部算术，但不做标准表与 PI 的逐项单价比对。结论只用 `一致 / 待确认 / 不一致 / 无法核价 / 未核对`。
 - **待甄别**不计入异常，只在「待甄别」小节列出。
 
 ## 输出
@@ -167,7 +165,7 @@ PO 模板：SPH/CYL 矩阵型（行 SPH、列 CYL、底部 `SUB` 合计）、Dia
   2. 需确认的订单，无异议回复「确认无误」，需改直接说明；
   3. 确认清单表（`# | 订单号 | 结论 | 处理选择：确认无误 / 需改单 / 需补材料`），业务复制编号回一句即可。
 
-**Excel 1 页**（`build-report.ps1`）：R1 标题，R2 运行情况（共 N 单 / 有问题 N 单 / 需确认 N 单（其中缺资料 N 单）），紧接着问题清单，列＝订单号 / 问题环节 / 问题 / 应为 / 实为 / 问题文件名。问题环节只写五个业务名称（直径归类/光度正负/二维表填位/数量金额/需确认），不写旧编号、A/B 前缀或代码名；硬错误用「实为X，应为Y」，软问题用短句+动作。长文本自动换行，行高自适应。→ [report-output](references/report-output.md)
+**Excel 1 页**（`run_audit.py` / `standard_audit.py` 内置报告生成）：R1 标题，R2 运行情况（共 N 单 / 有问题 N 单 / 需确认 N 单（其中缺资料 N 单）），紧接着问题清单，列＝订单号 / 问题环节 / 问题 / 应为 / 实为 / 问题文件名。问题环节只写五个业务名称（直径归类/光度正负/二维表填位/数量金额/需确认），不写旧编号、A/B 前缀或代码名；硬错误用「实为X，应为Y」，软问题用短句+动作。长文本自动换行，行高自适应。→ [report-output](references/report-output.md)
 
 ## 边界
 
@@ -190,6 +188,7 @@ PO 模板：SPH/CYL 矩阵型（行 SPH、列 CYL、底部 `SUB` 合计）、Dia
 
 ## 关键坑
 
-- 本机没有 Python / Node；`.xls` 只能走 Excel COM，`.xlsx` 直接解 zip 读 XML 更稳；写 xlsx 用 OpenXML + zip。
-- PowerShell 把 `‘’“”` 当引号，字符串里出现会截断；`@('a'+$x+'b', 0)` 会被逗号拆成多元素。
-- `-File` 传参时逗号不拆数组，需自己 `-split '[,;]'`。
+- 运行环境为 **Python 3.8+ 零 pip**：openpyxl/xlrd 等依赖随 skill 打包在 `python/_vendor/`，无 Excel COM、无 pwsh 依赖；OCR 依赖为独立包（见上文安装节）。
+- 独立入口脚本（`standard_audit.py`、`router.py`）头部需 `try: import _bootstrap_path` 才能找到 `_vendor`；直接用系统 Python 跑会报 openpyxl 导入失败。
+- 数字解析统一走 Convert-Num 口径：西语千分位/逗号小数（`2,50`→2.5），勿用 float() 直转。
+- legacy 28 单 / 32 单是逐字节零差异硬门槛：任何判定口径改动后必须复跑两批，Issues 集合逐单一致才允许提交。

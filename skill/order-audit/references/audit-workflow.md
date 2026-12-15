@@ -2,12 +2,12 @@
 
 ## 1. 端到端流程
 
-1. 选择路线：`run-audit.ps1 -Mode legacy|standard|compare`。老路线需要目录 + 三类单据；标准表路线需要已填写标准表 D 页 + PI；compare 同时跑两条路线并生成对照摘要。
-2. 老路线执行 `audit.ps1 -Root … [-Manifest …] [-Mapping …] [-U8Mapping … -CustomerCode …] -Out r.json`
-   → 产出 `r.json`（结论/问题/文件/映射）+ 同目录 `audit_summary.md` + `audit_runs.log`；首次生成 `audit_baseline.json`。
-3. 老路线执行 `build-report.ps1 -Data r.json -Out 核对报告.xlsx` → 1 个 worksheet（核对报告：开头运行情况 + 问题清单，按业务员核对流程分组，长文本换行自适应）；标准表路线执行 `standard-audit.ps1` → JSON + Markdown。
+1. 选择路线（统一入口 `router.py` 自动选路）：legacy 判定线需要目录 + 三类单据；标准表路线需要已填写标准表 D 页 + PI。
+2. legacy 线执行 `python/python/run_audit.py <目录> [--mapping 对照表] [-o 输出目录]`
+   → 产出 `r.json`（结论/问题/文件/映射）+ 同目录 `audit_summary.md` + `audit_runs.log`；首次生成 `audit_baseline.json`；报告 `核对报告.xlsx` 同步生成。
+3. 报告生成已内置（1 个 worksheet：核对报告——开头运行情况 + 问题清单，按业务员核对流程分组，长文本换行自适应）；标准表路线执行 `python/python/standard_audit.py` → JSON + Markdown + 核对报告。
 4. 把 summary 三段式 + 报告交给业务；业务反馈后改单再重跑，报新的 RunId。
-5. 工作区批量：`.batch\run-batch.ps1`（逐单 r.json + index.json）；一键现场重跑：`run-all.ps1`；HKO 回归：`compare-regress.ps1`。这些是运维脚本，不随 skill 包发布。
+5. 工作区批量：`python/python/batch_audit.py`（逐单 r.json + index.json）；HKO 回归用 28/32 硬门槛复跑比对。历史 PowerShell 运维脚本已移入 `archive/deprecated/scripts/`，不再使用。
 
 ## 2. 识别顺序（不假设客户码/文件名/行列位置）
 
@@ -83,7 +83,7 @@ xlsx，但金额是公式 → **读值走 Excel COM**（解压读 `<v>` 常为 0
 | Excel COM 拒绝调用 | 批量开 `.xls` 报 `RPC_E_CALL_REJECTED` | 注册 IOleMessageFilter，`RetryRejectedCall` 返回 99，逐文件重试 |
 | 写 xlsx 类型错误 | COM `Range.Value2 = 二维数组` 抛无法转换 | 用 OpenXML 文本 + zip 打包 |
 | 文件名方括号 | `[Content_Types].xml` 被当通配符 | `[System.IO.File]::WriteAllText` 直接写 |
-| 环境 | 无 Python / Node | PowerShell 7（`C:\Program Files\PowerShell\7\pwsh.exe`）+ Excel COM |
+| 环境 | Python 3.8+ 零 pip（openpyxl/xlrd 随包 `python/_vendor/`，无 Excel COM、无 pwsh） |
 | 多 sheet 只读第一个 | 数量偏小（11 vs 53） | 遍历全部 sheet 求和（辅助页去重，见 quantity-matrix） |
 | PI 金额公式 | 解压读 0，误判缺失 | COM 读重算后的 `Value2` |
 | 目录被整理过 | 根目录扫不到 | 加 `-Recurse` |

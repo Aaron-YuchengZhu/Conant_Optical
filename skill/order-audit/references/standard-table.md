@@ -1,6 +1,6 @@
 # 标准表可选入口
 
-标准表是可选的中间层，不替代现有主流程。主流程仍使用 `audit.ps1`；需要先做标准表核验时，使用 `standard-audit.ps1`。
+标准表是可选的中间层，不替代现有主流程。主流程仍使用 `run_audit.py`（legacy 判定线）；需要先做标准表核验时，使用 `standard_audit.py`。
 
 ## 适用场景
 
@@ -15,19 +15,14 @@
 
 ## 命令
 
-```powershell
-pwsh scripts/run-audit.ps1 -Mode standard `
-  -StandardTable "C:\orders\订单核对标准化空表-已填写.xlsx" `
-  -PI "C:\orders\PI-ORDER.xlsx" `
-  -OutDir "C:\orders\输出\标准表核对"
+```bash
+python python/standard_audit.py --standard "C:\orders\订单核对标准化空表-已填写.xlsx" --pi "C:\orders\PI-ORDER.xlsx" -o "C:\orders\输出\标准表核对"
 ```
 
 只校验标准表、不传 PI：
 
-```powershell
-pwsh scripts/run-audit.ps1 -Mode standard `
-  -StandardTable "C:\orders\标准表.xlsx" `
-  -OutDir "C:\orders\输出\标准表校验"
+```bash
+python python/standard_audit.py --standard "C:\orders\标准表.xlsx" -o "C:\orders\输出\标准表校验"
 ```
 
 ## D 页最低字段

@@ -7,8 +7,163 @@
 import os
 import re
 from .excel import read_sheets, cell_text
-from .names import norm
+from .names import (norm, norm_comma_dec, legacy_norm, match_key, legacy_sim,
+                    alias_key, strip_power_loose, loose_sig, product_sig,
+                    sig4, sig_usable)
 from .models import Mapping
+
+SEC1_HEADERS = ['客户来单品名', '客户品名', '客户型号', '客户来单', '客户订单号缩写',
+                '来单', '原单品名', '原品名', '产品英文名', '翻单系统品名',
+                'DESCRIPTION', 'DESCRIBTION', 'SPECIFICATION',
+                'Customer Product', 'Customer Item', 'Customer Description',
+                'Product Name', 'Item Description']
+SEC2_HEADERS = ['发票品名', '发票', '发票名称', 'Invoice Product',
+                'Invoice Description', 'Invoice Item', 'PI Description']
+COMPANY_HEADERS = ['780品名', '780名称', '公司品名', '公司名', '公司', '中文品名',
+                   '中文品种', '中文', '存货分类名称', '存货名称', '产品中文名',
+                   '产品名称', '品种', '订单品名', '内部品名',
+                   'Company Product', 'Internal Product', '存货']
+
+
+def _col_letter(i):
+    s = ''
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _header_index(cells, headers):
+    """表头按整格精确匹配；只在格子里夹了空格/序号时放宽，避免正文里的
+    「公司规格」「公司条码」把备注列误认成公司品名列。"""
+    lows = [h.lower() for h in headers]
+    for j, c in enumerate(cells):
+        t = re.sub(r'\s+', '', str(c or '').strip().lower())
+        if t in lows:
+            return j
+    for j, c in enumerate(cells):
+        t = re.sub(r'\s+', '', str(c or '').strip().lower())
+        if any(h in t and len(t) <= len(h) + 4 for h in lows):
+            return j
+    return -1
+
+
+def load_full(path):
+    """加载 legacy 等价的两级映射池：p1(Customer→Company)、p2(Invoice→Company)。
+
+    每条记录带 Sheet/Row/列字母，供报告的「应为/实为」和四方证据定位。
+    无独立「发票品名」列时（HKO 表），p2 复用客户来单列，与 legacy 一致。
+    """
+    p1, p2 = [], []
+    try:
+        sheets = read_sheets(path)
+    except Exception:
+        return p1, p2
+    for sname, rows in sheets.items():
+        hrow, ccol, icol, cocol = -1, -1, -1, -1
+        for i, row in enumerate(rows[:30]):
+            cells = [cell_text(v) for v in row]
+            a = _header_index(cells, SEC1_HEADERS)
+            b = _header_index(cells, SEC2_HEADERS)
+            c = _header_index(cells, COMPANY_HEADERS)
+            if c >= 0 and (a >= 0 or b >= 0):
+                hrow, ccol, icol, cocol = i, a, b, c
+                break
+        if hrow < 0:
+            continue
+        for i in range(hrow + 1, len(rows)):
+            cells = [cell_text(v) for v in rows[i]]
+            company = cells[cocol].strip() if cocol < len(cells) else ''
+            customer = cells[ccol].strip() if ccol >= 0 and ccol < len(cells) else ''
+            invoice = cells[icol].strip() if icol >= 0 and icol < len(cells) else customer
+            row_no = i + 1
+            if customer and company:
+                p1.append({'Customer': customer, 'Company': company, 'Sheet': sname,
+                           'Row': row_no, 'CustomerCol': _col_letter(ccol),
+                           'CompanyCol': _col_letter(cocol)})
+            if invoice and company:
+                p2.append({'Invoice': invoice, 'Company': company, 'Sheet': sname,
+                           'Row': row_no, 'InvoiceCol': _col_letter(icol if icol >= 0 else ccol),
+                           'CompanyCol': _col_letter(cocol)})
+    return p1, p2
+
+
+def _method_for_rank(rank, score):
+    return {7: '归一化', 6: '别名归一化', 5: '去光度段一致',
+            4: '签名一致(扩展)', 3: '签名一致', 2: '签名一致(缺直径)'}.get(
+                rank, '近似(%s)' % score)
+
+
+def match_product(desc, pool, prop='Customer', threshold=0.55):
+    """legacy Find-MapLoose 等价：归一化 > 别名 > 去光度 > 扩展签名 > 原签名 > 相似度。
+
+    返回 None 或 dict(rec, method, score, rank, matched)。
+    """
+    if not desc or not pool:
+        return None
+    dkey = match_key(desc)
+    dk = alias_key(desc)
+    dpw = strip_power_loose(desc)
+    dsig = product_sig(desc)
+    dlsig = loose_sig(desc)
+    ds4 = sig4(dlsig)
+    cands = []
+    for rec in pool:
+        v = str(rec.get(prop) or '').strip()
+        if not v:
+            continue
+        mk_eq = bool(dkey and match_key(v) == dkey)
+        ck = alias_key(v)
+        alias_eq = bool(dk and ck and dk == ck)
+        pw_eq = bool(dpw and strip_power_loose(v) == dpw)
+        c_sig = product_sig(v)
+        c_lsig = loose_sig(v)
+        lsig_ok = sig_usable(dlsig) and sig_usable(c_lsig)
+        lsig_eq = bool(lsig_ok and c_lsig == dlsig)
+        lsig4_eq = bool(lsig_ok and sig4(c_lsig) == ds4)
+        score = legacy_sim(v, desc)
+        if not (mk_eq or alias_eq or pw_eq or lsig_eq or lsig4_eq or score >= threshold):
+            continue
+        rank = 7 if mk_eq else 6 if alias_eq else 5 if pw_eq else 4 if lsig_eq else 2 if lsig4_eq else 1
+        cands.append({'rec': rec, 'rank': rank, 'score': score, 'matched': v})
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (x['rank'], x['score']), reverse=True)
+    top = cands[0]
+    top['method'] = _method_for_rank(top['rank'], top['score'])
+    top['candidates'] = cands[:3]
+    return top
+
+
+def match_layered(desc, pool, prop='Customer', is_invoice=False):
+    """legacy 完整三级顺序：精确 → 归一化(/PI 近似≥0.7) → 分级兜底。
+
+    返回 (rec, method, evidence)；evidence 为 match_product 结果或 None。
+    """
+    if not desc or not pool:
+        return None, '未命中', None
+    d = str(desc).strip()
+    for rec in pool:
+        if str(rec.get(prop) or '').strip() == d:
+            return rec, '精确', None
+    k = match_key(d)
+    if k:
+        for rec in pool:
+            if match_key(rec.get(prop)) == k:
+                return rec, '归一化', None
+    if is_invoice:
+        best, best_s = None, 0.0
+        for rec in pool:
+            s = legacy_sim(rec.get(prop), desc)
+            if s > best_s:
+                best, best_s = rec, s
+        if best is not None and best_s >= 0.7:
+            return best, '近似(%s)' % best_s, None
+    ev = match_product(desc, pool, prop)
+    if ev:
+        return ev['rec'], ev['method'], ev
+    return None, '未命中', None
 
 
 def load_mapping(path, customer_keywords=None):

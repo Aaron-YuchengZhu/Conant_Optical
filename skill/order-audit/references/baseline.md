@@ -32,5 +32,5 @@
 
 - `.batch\regress\HKO17\r.v6.json`：17 单基线（FI-2611362/1367、FO-2611375-1378、FT-2611363-1366、SM-2611327-2611333）。
 - `.batch\regress\HKO28\r.v6.json`：28 单基线；源数据在 `初版测试\28单\订单源文件`。
-- 对比脚本：`compare-regress.ps1`（订单数、issue 文本、10 个 verdict 字段）；`compare-ab.ps1` 的历史基线目录已清理，改以 `compare-regress.ps1` 为零差异门槛。
+- 对比门槛：HKO28/32 逐字节回归（订单数、issue 文本、verdict 字段逐单一致）。历史 PowerShell 对比脚本（`compare-regress.ps1` 等）已移入 `archive/deprecated/scripts/`，现以 Python 线复跑 + 逐单比对为零差异门槛。
 - **硬门槛**：任何改动后 HKO17/28 与泛化 25 单都要逐单零差异，除非任务书列明是预期变化。

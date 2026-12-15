@@ -4,6 +4,15 @@
 
 ---
 
+## [2.6.0] — 2026-12-15
+
+全 Python 迁移收口（阶段 4，结构性升级）：PowerShell 路线正式退役，交付形态变为 Python-only。
+
+- **router 归一**：`app/router.py` 三路收敛为纯 Python 选路壳——standard 路 `python/standard_audit.py`（standard-audit.ps1 786 行全量移植，JSON 键 Meta/Summary/Warnings/Validation/StandardRows/Groups/PI/Matches/Issues 与 ps1 同构），其余路 `python/run_audit.py`；两路都出同一份 6 列单页 `核对报告.xlsx`。standard 报告 R2 按 `StandardRows[].Order` 去重计单（修复此前「共 0 单」）。
+- **PowerShell 退役**：`app/scripts/*.ps1` 与 `run.ps1`/`run-*.cmd` 全部移入 `archive/deprecated/scripts/`（考古用，不参与运行）；三处运行时安装同步删除 .ps1/.cmd；交付包不含任何 .ps1 运行依赖，无 Excel COM、无 pwsh。
+- **验证**：standard 路线用构造标准表 + PI 端到端跑通（2 组匹配、0 硬问题、PI 算术一致），router 自动选路出同格式报告；28/32 Python 报告与 legacy 基线逐字节一致（Issues 1/12），legacy 双门槛复跑 1/12；全新增解压 `bootstrap.py --doctor` 4/4；四处代码 md5 一致。
+- **文档**：README / 版本说明 / 状态与方案 / 迁移清单 / SKILL.md 全部更新为 2.6.0 Python-only 口径。
+
 ## [2.5.5] — 2026-12-15
 
 阶段 3 保真度补丁（承接 2.5.4；不新增规则，只对齐报告字段与 legacy 的逐字节差异）：

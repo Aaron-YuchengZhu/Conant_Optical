@@ -54,15 +54,14 @@ manifest 里**没写 `PI`** ⇒ 本单本来就不出 PI：
 
 ## 5. 批跑
 
-```powershell
-# 逐单跑（带 manifest）
-.\.batch\run-batch.ps1 -Manifest .\.batch\manifest-all.json
+```bash
+# 批量核对整个目录树（自动逐单分组）
+python python/batch_audit.py "C:\orders\泛化测试集" -o "C:\orders\输出\批量"
 # 单测
-pwsh -NoProfile -File .trae\skills\order-audit\scripts\audit.ps1 `
-  -Root "F:\...\需要检查的订单" -Manifest .\.batch\manifest.json -Out .\.batch\tmp\r.json
+python python/run_audit.py "F:\...\需要检查的订单" -o "输出目录" --mapping "客户信息汇总（中英文对照）.xlsx"
 ```
 
-输出：`.batch\runs\<safeDir>\r.json` + `index.json`。
+输出：输出目录下逐单 `r.json` + `index.json`（batch_audit.py 汇总）。
 
 ## 6. 参数纪律
 

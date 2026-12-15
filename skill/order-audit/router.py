@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""统一入口：按输入自动选路，两路都只交付同一份「核对报告.xlsx」。
+"""统一入口：按输入自动选路，三路全部 Python，交付同一份「核对报告.xlsx」。
 
-选路规则（用户 2.5.0 口径）：
-  1) 标准表（已填写的标准表/标准化空表）→ legacy -Mode standard
-  2) 规整 HKO 订单包（合并二维表 + 客户采购单 + PI）→ legacy -Mode legacy
-  3) 有原始 PO 的其余包 → Python run_audit.py（统一入口）
+选路规则（用户 2.5.0 口径；2.6.0 起 PowerShell 路线退役，legacy/standard
+语义由 Python 线等价承接）：
+  1) 标准表（已填写的标准表/标准化空表）→ standard_audit.py（标准表 ↔ PI）
+  2) 规整 HKO 订单包 / 其余包 → run_audit.py（链式核对统一入口）
 报告统一：无论哪条路，输出目录里都会有「核对报告.xlsx」（6 列单页）。
 
 用法：
-  python app/router.py <订单包目录> -o <输出目录> [--mapping 对照表.xlsx] [--pwsh pwsh]
+  python app/router.py <订单包目录> -o <输出目录> [--mapping 对照表.xlsx]
 """
 import argparse
 import os
@@ -20,6 +20,11 @@ APP = os.path.dirname(os.path.abspath(__file__))
 PY = os.path.join(APP, 'python')
 if PY not in sys.path:
     sys.path.insert(0, PY)
+
+try:
+    import _bootstrap_path  # 零 pip：加载随包依赖（openpyxl 等）
+except ImportError:
+    pass
 
 
 def _files(pkg):
@@ -48,24 +53,12 @@ def _has_standard_table(files):
     return None
 
 
-def _hko_merge_count(files):
-    """规整 HKO 批量的合并二维表数量。
-
-    多单批次（28/32 单）走 legacy；单订单包即使文件名叫「合并二维表」，
-    也走 Python——用户的五步判定和品名自洽检查在单包上才有逐单意义。
-    """
-    return sum(1 for f in files if re.search(r'合并二维表|780', os.path.basename(f)))
-
-
 def choose_route(pkg):
+    """返回 (route, info)：route ∈ {standard, python}（legacy 并入 python）。"""
     files = _files(pkg)
     std = _has_standard_table(files)
     if std:
         return 'standard', std
-    if _hko_merge_count(files) >= 2:
-        return 'legacy', None
-    # 有原始 PO（文件名含 PO/Order/Pedido/CONANT/FOR）走 Python；
-    # 没有明确 PO 也走 Python——它会标「需人工核对」，不会静默通过。
     return 'python', None
 
 
@@ -75,7 +68,7 @@ def _run(cmd, **kw):
 
 
 def write_standard_report(json_path, out_path):
-    """把 standard-audit.ps1 的 JSON 转成同格式 6 列核对报告。"""
+    """把 standard_audit.json 转成同格式 6 列核对报告。"""
     import json as _json
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
@@ -83,7 +76,15 @@ def write_standard_report(json_path, out_path):
     with open(json_path, encoding='utf-8') as f:
         data = _json.load(f)
     issues = data.get('Issues') or []
+    # standard_audit.json 没有 Orders 键；标准表路线按 StandardRows[].Order 去重计单。
     orders = data.get('Orders') or []
+    if not orders:
+        seen = set()
+        for row in (data.get('StandardRows') or []):
+            o = str(row.get('Order', '') or '').strip()
+            if o and o not in seen:
+                seen.add(o)
+                orders.append(o)
     hard = sum(1 for i in issues if i.get('Verdict') == '不一致')
     pending = sum(1 for i in issues if i.get('Verdict') == '待确认')
     wb = Workbook()
@@ -124,54 +125,41 @@ def write_standard_report(json_path, out_path):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='订单核对统一入口（自动选路）')
+    ap = argparse.ArgumentParser(description='订单核对统一入口（自动选路，纯 Python）')
     ap.add_argument('package', help='订单包目录')
     ap.add_argument('-o', '--out', help='输出目录')
-    ap.add_argument('--mapping', help='legacy 路线必需：客户品名对照表')
+    ap.add_argument('--mapping', help='订单包路线可选：客户品名对照表')
     ap.add_argument('--pi', help='standard 路线可选：PI 文件')
     ap.add_argument('--preprocess', action='store_true', help='Python 路线可选：先跑 OCR 规整')
-    ap.add_argument('--pwsh', default='pwsh', help='PowerShell 可执行文件（默认 pwsh）')
     args = ap.parse_args(argv)
 
     pkg = os.path.abspath(args.package)
     out = os.path.abspath(args.out or os.path.join(pkg, '核对结果'))
     os.makedirs(out, exist_ok=True)
     sys.path.insert(0, PY)
-    from hko_audit.excel import read_sheets, cell_text  # noqa: F401
 
     route, info = choose_route(pkg)
     print('选路: %s%s' % (route, ('（%s）' % os.path.basename(info)) if info else ''))
 
-    if route == 'python':
-        cmd = [sys.executable, os.path.join(PY, 'run_audit.py'), pkg, '-o', out]
-        if args.preprocess:
-            cmd.append('--preprocess')
-        rc = _run(cmd)
-        return rc
-
-    # legacy / standard → 调 PowerShell，产出 audit_results.json + 核对报告.xlsx
-    run_ps1 = os.path.join(APP, 'run.ps1')
-    ps_cmd = [args.pwsh, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', run_ps1,
-              '-Mode', route, '-Root' if route == 'legacy' else '-StandardTable',
-              pkg if route == 'legacy' else info, '-OutDir', out]
-    if route == 'legacy' and args.mapping:
-        ps_cmd += ['-Mapping', os.path.abspath(args.mapping)]
-    if route == 'standard' and args.pi:
-        ps_cmd += ['-PI', os.path.abspath(args.pi)]
-    rc = _run(ps_cmd)
-    if rc != 0:
-        return rc
     if route == 'standard':
         sj = os.path.join(out, 'standard', 'standard_audit.json')
+        cmd = [sys.executable, os.path.join(PY, 'standard_audit.py'), info,
+               '-o', sj]
+        if args.pi:
+            cmd += ['-pi', os.path.abspath(args.pi)]
+        rc = _run(cmd)
+        if rc != 0:
+            return rc
         if os.path.exists(sj):
             write_standard_report(sj, os.path.join(out, '核对报告.xlsx'))
         return 0
-    # legacy 报告在 out/legacy/核对报告.xlsx；复制到 out 根，统一交付位置
-    nested = os.path.join(out, 'legacy', '核对报告.xlsx')
-    if os.path.exists(nested):
-        import shutil
-        shutil.copy(nested, os.path.join(out, '核对报告.xlsx'))
-    return 0
+
+    cmd = [sys.executable, os.path.join(PY, 'run_audit.py'), pkg, '-o', out]
+    if args.preprocess:
+        cmd.append('--preprocess')
+    if args.mapping:
+        cmd += ['--mapping', os.path.abspath(args.mapping)]
+    return _run(cmd)
 
 
 if __name__ == '__main__':
