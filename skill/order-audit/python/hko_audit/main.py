@@ -63,7 +63,70 @@ def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=F
                             mapping_baseline=mapping_baseline)
     except Exception as e:
         manifest.setdefault('baseline', {})['error'] = '全局规则(阶段0)失败: %s' % e
+    try:
+        _apply_name_rules(pkg_dir, results, manifest, mapping_file=mapping_file)
+    except Exception as e:
+        manifest.setdefault('name_mapping', {})['error'] = '品名映射(阶段1)失败: %s' % e
     return results, manifest
+
+
+def _apply_name_rules(pkg_dir, results, manifest, mapping_file=None):
+    """阶段 1 品名映射规则：对照表漏材质码 / 发票品名近似匹配。
+
+    与阶段 0 一样只挂 steps['需确认']，不改数量/金额判定，不写中间表。
+    """
+    from . import name_audit
+
+    mev = manifest.get('mapping_evidence') or []
+    if mapping_file:
+        cur = mapping_file
+    elif mev:
+        cur = _evidence_path(mev[0][0], mev[0][1], pkg_dir, None, mapping_file)
+    else:
+        cur = ''
+    if not cur or not os.path.isfile(cur):
+        manifest.setdefault('name_mapping', {})['note'] = '无可用对照表，跳过品名映射规则'
+        return
+    p1, p2 = mapping.load_full(cur)
+    if not p1 and not p2:
+        manifest.setdefault('name_mapping', {})['note'] = '对照表未解析出映射行'
+        return
+    files = manifest.get('files') or []
+    # 2.5.2：merge 路径已由 namecheck（legacy 判定链移植）覆盖的单不再走
+    # name_audit 旧近似判定，避免同一单品名问题重复报。
+    handled = set()
+    for e in (manifest.get('merge_first') or {}).get('namecheck') or []:
+        if isinstance(e, dict) and e.get('order'):
+            handled.add(e['order'])
+    hit = 0
+    for res in results:
+        order = getattr(res, 'order', '') or ''
+        if not order or order in handled:
+            continue
+        po_path = name_audit.find_po_file(order, files, pkg_dir)
+        pi_desc = ''
+        for lc in (getattr(res, 'line_checks', None) or []):
+            if lc.get('pi_name'):
+                pi_desc = lc['pi_name']
+                break
+        merge_name = ''
+        for lc in (getattr(res, 'line_checks', None) or []):
+            if lc.get('po_name'):
+                merge_name = lc['po_name']
+                break
+        issues, notes = name_audit.judge_order(
+            order, res, po_path, pi_desc, p1, p2, merge_name=merge_name)
+        for item in issues:
+            _attach_soft(res, item['detail'], note=item['note'])
+            hit += 1
+        for note in notes:
+            if note not in (getattr(res, 'notes', None) or []):
+                res.notes.append(note)
+    pending = sum(1 for r in results for n in (getattr(r, 'notes', None) or [])
+                  if '【待甄别】' in str(n))
+    manifest.setdefault('name_mapping', {}).update(
+        {'file': os.path.basename(cur), 'p1': len(p1), 'p2': len(p2),
+         'issues': hit, 'pending': pending})
 
 
 def _evidence_path(level, fn, pkg_dir, root_dir, mapping_file):
@@ -372,9 +435,28 @@ def _audit_package_inner(pkg_dir, out_dir, root_dir=None, def_orders=None,
         try:
             from . import merge_first, notes as notes_mod
             pkg_notes = notes_mod.collect(files, pkg_dir)
+            # 阶段 1（2.5.2）：对照表可用时装载 p1/p2 行，启用 namecheck 判定链
+            mapping_info = None
+            map_ev = []
+            try:
+                from . import namecheck as _nc
+                if mapping_file:
+                    mapping_info = _nc.load_mapping_rows(mapping_file)
+                    map_ev = [('指定', os.path.basename(mapping_file), 0)]
+                else:
+                    _ent, _ev = mapping.load_for_package(pkg_dir, root_dir)
+                    for lvl, fn, cnt in _ev:
+                        _p = _evidence_path(lvl, fn, pkg_dir, root_dir, None)
+                        if _p and os.path.isfile(_p):
+                            mapping_info = _nc.load_mapping_rows(_p)
+                            map_ev = [(lvl, fn, cnt)]
+                            break
+            except Exception:
+                mapping_info = None
             mf_results, merge_meta = merge_first.try_merge_first(
                 files, early_invoices, pkg_dir, root_dir=root_dir,
-                notes=pkg_notes, po_groups=po_groups)
+                notes=pkg_notes, po_groups=po_groups,
+                mapping_info=mapping_info)
             if mf_results:
                 for r in mf_results:
                     r.price_source = 'PI'
@@ -386,6 +468,8 @@ def _audit_package_inner(pkg_dir, out_dir, root_dir=None, def_orders=None,
                     'po_used_poc_fallback': used_poc_fallback,
                     'pi_source': [os.path.relpath(f, pkg_dir) for f in pi_files_early],
                     'pi_fallback': False,
+                    'mapping_evidence': [{'level': a, 'file': b, 'entries': c}
+                                          for a, b, c in map_ev],
                     'chain': 'A 客户PO→二维表 / B 二维表→PI / C PO→PI(传递,未单独核)',
                     'merge_first': merge_meta,
                     'notes': po_source_note,

@@ -32,6 +32,8 @@ class Invoice:
     source: str = ''
     is_pl_fallback: bool = False
     adjustments: list = field(default_factory=list)  # 调整项 [(名称, 金额)]：运费/折扣/杂费，无数量
+    sheet_name: str = ''       # 明细 sheet 名（品名证据定位用）
+    desc_col_letter: str = ''  # 品名列字母（A13 这类定位）
 
 
 @dataclass
@@ -82,3 +84,4 @@ class CheckResult:
     price_source: str = 'PI'  # PI / 无（PL 装箱单忽略）
     stages: dict = field(default_factory=dict)  # 三段核对独立状态: A客户PO→二维表 / B二维表→PI / C(传递,暂不做)
     steps: dict = field(default_factory=dict)   # 五步业务员核对顺序的逐级判定（2.4.4 起进入判定逻辑）
+    name_verdict: str = ''  # 品名映射判定（已映射/近似映射/不一致/未收录/未核对，2.5.2 阶段1）

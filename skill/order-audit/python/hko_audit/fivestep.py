@@ -267,8 +267,13 @@ def pairs_from_sources(exact_pairs, merge_rows, inv_lines,
 
 
 def apply_to_result(res, findings):
-    """把 findings 写进 CheckResult.steps；返回最高级别的硬判定文本（无则 None）。"""
-    steps = {v: {'status': '通过', 'detail': ''} for v in STEPS.values()}
+    """把 findings 写进 CheckResult.steps；返回最高级别的硬判定文本（无则 None）。
+
+    2.5.2（阶段 1）：finding 可带 should/actual/locations/hidden（namecheck
+    四类判定产出），原样保留在 steps[环节]['findings']，报告按显式字段渲染；
+    无显式字段的 finding（fivestep/光度矩阵）沿用「同环节合并一行」旧口径。
+    """
+    steps = {v: {'status': '通过', 'detail': '', 'findings': []} for v in STEPS.values()}
     hardest = None
     for f in findings:
         name = f['step_name']
@@ -276,6 +281,11 @@ def apply_to_result(res, findings):
         if cur['status'] == '通过' or f['level'] == '不一致':
             cur['status'] = f['level']
         cur['detail'] = (cur['detail'] + '；' if cur['detail'] else '') + f['detail']
+        cur['findings'].append({
+            'detail': f['detail'], 'level': f['level'],
+            'should': f.get('should'), 'actual': f.get('actual'),
+            'locations': f.get('locations') or [], 'hidden': bool(f.get('hidden')),
+        })
         if f['level'] == '不一致' and hardest is None:
             hardest = name + '不一致'
     res.steps = steps

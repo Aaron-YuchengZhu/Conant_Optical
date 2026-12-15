@@ -1,6 +1,7 @@
 """输出报告 JSON + 二维表格式的中间表（xlsx，仅供参考）。"""
 import os
 import json
+import re
 from .excel import cell_text
 
 
@@ -110,7 +111,6 @@ def write_merge_style(results, out_dir, manifest=None, filename='核对中间表
 
 def _split_problem(detail):
     """从直观文案拆出（问题, 应为, 实为），供核对报告 6 列使用。"""
-    import re
     d = (detail or '').strip()
     should = actual = '—'
     # 缺失：「MR-8缺失」→ 应为 MR-8、实为 空
@@ -126,11 +126,55 @@ def _split_problem(detail):
     return d, should, actual
 
 
+def _short_loc(locations):
+    """ShortLoc 移植（build-report.ps1 同口径）：位置串缩写去冗余。
+
+    规则：整块文件名（含订单号）先缩写再清残留订单号；工作表「→sheet「；
+    「→」与「/」统一为「 / 」；相邻重复段去重；超 26 字符段截 24+「…」；
+    各位置段以「；」分隔进、以换行出。
+    """
+    if not locations:
+        return ''
+    loc = '；'.join(str(x) for x in locations if str(x).strip())
+    if not loc or loc.strip() == '/':
+        return ''
+    out = []
+    for p in loc.split('；'):
+        p = p.strip()
+        if not p:
+            continue
+        p = re.sub(r'对照表《[^》]*》', '对照表', p)
+        p = re.sub(r'PI-MXZ-[A-Z]{1,4}-\d{6,7}\.xlsx', 'PI发票', p)
+        p = re.sub(r'MXZ-[A-Z]{1,4}-\d{6,7}\s*FOR\s+[^/；]*?-CONANT'
+                   r'(?:\s+(?:minus|plus))?\.xls', 'PO', p)
+        p = p.replace('合并二维表（780）.xls', '合并二维表')
+        p = re.sub(r'MXZ-[A-Z]{1,4}-\d{6,7}\s*', '', p)
+        p = p.replace('工作表「', 'sheet「')
+        p = re.sub(r'\s*→\s*', ' / ', p)
+        p = re.sub(r'\s*/\s*', ' / ', p)
+        segs = []
+        for s in p.split(' / '):
+            s = s.strip()
+            if not s or (segs and segs[-1] == s):
+                continue
+            segs.append(s)
+        segs = [s[:24] + '…' if len(s) > 26 else s for s in segs]
+        if segs:
+            out.append(' / '.join(segs))
+    return '\n'.join(out)
+
+
 def write_audit_report(results, out_dir, manifest=None, filename='核对报告.xlsx'):
     """生成 1 页核对报告（与 legacy build-report.ps1 同格式）。
 
     列＝订单号/问题环节/问题/应为/实为/问题文件名；R1 标题、R2 运行情况、
     R3 说明、R4 表头、冻结 A5、深蓝表头白字、全表黑字。
+
+    2.5.2（阶段 1）：steps 里的 namecheck finding 带显式 should/actual/
+    locations 时按 finding 逐行渲染（legacy 品名四类判定同口径），位置列走
+    ShortLoc；无显式字段的 finding（fivestep/光度矩阵）沿用「同环节合并一行」
+    旧口径。R2 按 legacy 订单分桶（互斥）：有硬问题行 → 有问题；仅软问题/
+    待甄别/品名近似映射/未核对 → 需确认（缺资料单附注）。
     """
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
@@ -148,33 +192,87 @@ def write_audit_report(results, out_dir, manifest=None, filename='核对报告.x
                 names.append(n.split('来源:', 1)[1].strip())
         return '\n'.join(dict.fromkeys(names)) if names else '—'
 
-    # 汇总问题行
+    # 汇总问题行 + 订单分桶
     rows = []
-    n_problem = 0
-    n_confirm = 0
+    hard_orders = set()
+    soft_orders = set()
+    supply_orders = set()
+
+    def emit(order, stage, level, prob, should, actual, loc, fallback_names):
+        hard = ('不一致' in str(level) and '需人工' not in str(level))
+        if hard:
+            hard_orders.add(order)
+        else:
+            soft_orders.add(order)
+            if '缺' in str(prob):
+                supply_orders.add(order)
+        rows.append((order, stage, prob, should, actual, loc or fallback_names))
+
     for res in results:
         res = res if isinstance(res, dict) else res.__dict__
         order = res.get('order', '')
         status = res.get('status', '') or ''
         steps = res.get('steps') or {}
+        fallback_names = src_names(res)
         for stage, sv in steps.items():
-            if not isinstance(sv, dict) or sv.get('status') in (None, '', '通过'):
+            if not isinstance(sv, dict):
                 continue
-            detail = sv.get('detail') or ''
-            if not detail:
-                continue
-            prob, should, actual = _split_problem(detail)
-            level = sv.get('status')
-            if '不一致' in str(level) and '需人工' not in str(level):
-                n_problem += 1
+            fl = sv.get('findings')
+            if fl:
+                for f in fl:
+                    if f.get('hidden'):
+                        # 待甄别：不渲染，只进本单需确认桶（legacy Pending 口径）
+                        soft_orders.add(order)
+                        continue
+                    if f.get('should') is None:
+                        continue  # 无显式字段的 finding 下面合并渲染
+                    if not f.get('detail'):
+                        continue
+                    emit(order, stage, f.get('level'), f['detail'],
+                         f.get('should'), f.get('actual'),
+                         _short_loc(f.get('locations')), fallback_names)
+                implicit = [f for f in fl
+                            if not f.get('hidden') and f.get('should') is None]
+                if implicit:
+                    detail = '；'.join(f['detail'] for f in implicit if f.get('detail'))
+                    if not detail:
+                        continue
+                    lvl = ('不一致' if any(f.get('level') == '不一致' for f in implicit)
+                           else '需人工复核')
+                    prob, should, actual = _split_problem(detail)
+                    emit(order, stage, lvl, prob, should, actual, '', fallback_names)
             else:
-                n_confirm += 1
-            rows.append((order, stage, prob, should, actual, src_names(res)))
+                if sv.get('status') in (None, '', '通过'):
+                    continue
+                detail = sv.get('detail') or ''
+                if not detail:
+                    continue
+                prob, should, actual = _split_problem(detail)
+                emit(order, stage, sv.get('status'), prob, should, actual, '',
+                     fallback_names)
+        # R2 分桶补充：品名映射近似/不一致/未收录/未核对 → 需确认（legacy 口径）
+        nv = res.get('name_verdict', '')
+        if nv and nv != '已映射':
+            soft_orders.add(order)
+        if str(status).startswith('未核对'):
+            soft_orders.add(order)
+            supply_orders.add(order)
+
+    confirm_orders = soft_orders - hard_orders
+    supply_only = supply_orders - hard_orders
+    n_problem = len(hard_orders)
+    n_confirm = len(confirm_orders)
+    if supply_only:
+        review_label = '需确认 %d 单（其中缺资料 %d 单）' % (
+            n_confirm, len(supply_only))
+    else:
+        review_label = '需确认 %d 单' % n_confirm
 
     total = len(results)
     ws['A1'] = '订单三方核对报告'
     ws.merge_cells('A1:F1')
-    ws['A2'] = '运行情况：共 %d 单　|　有问题 %d 单　|　需确认 %d 单' % (total, n_problem, n_confirm)
+    ws['A2'] = '运行情况：共 %d 单　|　有问题 %d 单　|　%s' % (
+        total, n_problem, review_label)
     ws.merge_cells('A2:F2')
     ws['A3'] = '说明：确定错误计入「有问题」；模糊映射/规则不一定对错/缺单据计入「需确认」，具体原因见问题清单。'
     ws.merge_cells('A3:F3')
@@ -184,6 +282,8 @@ def write_audit_report(results, out_dir, manifest=None, filename='核对报告.x
         cell.font = Font(bold=True, color='FFFFFF')
         cell.fill = PatternFill('solid', fgColor='1F4E79')
         cell.alignment = Alignment(wrap_text=True, vertical='center')
+    if not rows:
+        rows = [('（全部通过，无问题）', '', '', '', '', '')]
     for r, row in enumerate(rows, 5):
         for c, v in enumerate(row, 1):
             cell = ws.cell(r, c, v)

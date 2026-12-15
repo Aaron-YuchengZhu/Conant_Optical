@@ -4,6 +4,16 @@
 
 ---
 
+## [2.5.2] — 2026-12-15
+
+全 Python 迁移·阶段 1（品名映射体系，迁移清单见工作区 `迁移清单_Python统一路线.md`）。新增 `python/hko_audit/namecheck.py`（约 1000 行，legacy `audit.ps1` 匹配内核 L1049–1243 + 对照表装载 L888–992 + 判定链 L1896–2093 + 四类 issue L2321–2388 的完整移植）：
+
+- **六级匹配内核**：精确 → 归一化（MatchKey）→ 别名归一化（AliasKey，1.499/1.49→1.50、SH-HT 缩写等）→ 去光度段一致 → 签名一致（ProductSig：折射率|产品类型|膜层|材质码|直径，词表由 `app/profiles/generic.json` 驱动）→ 兜底相似度（Find-MapLoose）。
+- **品名四类判定进 Python 线**：有对照表时 `merge_first` 走 namecheck 判定链，取代 fivestep 品名软判定与同 sheet 自洽（口径被覆盖，避免重复报）；产出报告最终文案（品名复核「对照表未写材质码 MR8；请补录后重跑」/ 二维表品名「二维表品名<字段>实为「X」，应为「Y」」/ 品名近似「PI品名与对照表近似；请确认是否同一产品」），带 should/actual/locations 四方位置。
+- **报告渲染**：`report.py` 移植 `build-report.ps1` ShortLoc 位置缩写（对照表《…》→对照表、PI-MXZ-*.xlsx→PI发票、*FOR*CONANT.xls→PO、合并二维表（780）.xls→合并二维表、sheet 名去前导「#」、>26 字符段截 24+「…」、相邻去重）；R2 改为 legacy 订单分桶（互斥：硬问题行→有问题；软问题/待甄别/品名近似映射/未核对→需确认，缺资料附注）；`CheckResult` 新增 `name_verdict`。
+- **待甄别不计异常**：merge_weak（仅直径/用词出入）挂隐藏 steps 条目，只计数不渲染。
+- 回归：28 单报告行与 legacy 逐字段一致（2611382 品名复核，R2「有问题 0 / 需确认 18」逐字同）；32 单 8 条品名 issue 逐单逐字段对齐（4 条数量 issue 属阶段 2 范围，缺口已记录）；legacy 双门槛零漂移（RunId 8b6e746b07cc / c63698062ee8）；无 mapping 时 28/32 判定零漂移、泛化 25 单冒烟通过。全部测试用副本，原始数据未动。
+
 ## [2.5.1] — 2026-12-15
 
 全 Python 迁移·阶段 0（基线机制与全局规则，迁移清单见工作区 `迁移清单_Python统一路线.md`）。新增 `python/hko_audit/baseline.py`，`main.py` 内核核对后统一挂全局规则：

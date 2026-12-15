@@ -298,7 +298,8 @@ def _check_po_to_merge(po_groups, merge_rows, res, pkg_dir, notes=None, merge_fi
                       % (tag, len(po_groups), qty_list, merge_qty)}
 
 
-def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_groups=None):
+def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_groups=None,
+                    mapping_info=None):
     """二维表优先路径（客户 PO 为准 → 核二维表 → 核 PI）。
 
     判定口径（已实测：21/21 有二维表的包，R5 数量合计 == PI 总量）：
@@ -369,13 +370,68 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
         # ---- 五步业务员核对规则（2.4.4）：①②③ 跨单据技术参数逐级核对 ----
         # 以前这套顺序只用于报告分组；现在直径/光度/材质/膜层改动会真正影响结论。
         from . import fivestep
-        po_lines = [ln for g in (po_groups or []) for ln in g.lines]
-        step_pairs = fivestep.pairs_from_sources(
-            rec['exact_pairs'], rows, iv.lines, po_lines=po_lines)
-        step_findings = fivestep.evaluate_pairs(step_pairs)
-        # 二维表品名自洽（2.4.9）：同 sheet R5 品名行 C5 与 D5:H5 写法不一致，
-        # 是「只改一个格子」篡改的直接证据；PI/PO 短名没有材质码时也能抓到。
-        for r in rows:
+
+        # ---- 阶段 1（2.5.2）：有对照表时走 legacy 品名判定链 ----
+        # namecheck 是 audit.ps1 品名匹配 + 四类判定的移植；启用时取代
+        # fivestep 品名软判定与同 sheet 自洽（两者口径被其覆盖），避免重复报。
+        nc_result = None
+        if mapping_info and mapping_info.get('available'):
+            try:
+                from . import namecheck as _nc
+                inv_sources = {getattr(iv, 'source', '') for iv in invoices}
+                order_no = (res.order or os.path.basename(mf)).strip()
+                po_candidates = [f for f in files
+                                 if f not in merges
+                                 and f.lower().endswith(('.xls', '.xlsx'))
+                                 and os.path.basename(f) not in inv_sources
+                                 and order_no in os.path.basename(f)]
+                po_file = po_candidates[0] if po_candidates else None
+                po_info = _nc.po_product(po_file) if po_file else None
+                sheets_scan = _nc.scan_merge(mf)
+                pi_lines = [{'desc': l.raw_name, 'row': _nc._line_row(l)}
+                            for l in iv.lines]
+                nc_result = _nc.check_order(res.order, po_file, po_info, mf,
+                                             sheets_scan, iv, mapping_info,
+                                             pi_lines=pi_lines)
+                res.name_verdict = nc_result['verdict']
+                meta.setdefault('namecheck', []).append(
+                    {'order': res.order, 'verdict': nc_result['verdict']})
+            except Exception as e:
+                nc_result = None
+                meta.setdefault('namecheck_errors', []).append(
+                    '%s: %r' % (res.order, e))
+
+        if nc_result:
+            step_findings = []
+            for f in nc_result['findings']:
+                step_findings.append({
+                    'step': '', 'step_name': f['step'], 'level': f['status'],
+                    'detail': f['detail'], 'should': f.get('should', '—'),
+                    'actual': f.get('actual', '—'),
+                    'locations': f.get('locations', []),
+                })
+            # 待甄别（弱证据）：无可见需确认行时挂隐藏 steps 条目（只计数不渲染）
+            has_confirm_row = any(f['step'] == '需确认'
+                                 for f in nc_result['findings'])
+            if not has_confirm_row and nc_result['pending']:
+                p = nc_result['pending'][0]
+                step_findings.append({
+                    'step_name': '需确认', 'level': '需人工复核',
+                    'detail': p['text'], 'hidden': True,
+                    'locations': p.get('locations', []),
+                })
+                for p in nc_result['pending'][1:]:
+                    res.notes.append('【待甄别】%s' % p['text'])
+            for n in nc_result['notes']:
+                res.notes.append(n)
+        else:
+            po_lines = [ln for g in (po_groups or []) for ln in g.lines]
+            step_pairs = fivestep.pairs_from_sources(
+                rec['exact_pairs'], rows, iv.lines, po_lines=po_lines)
+            step_findings = fivestep.evaluate_pairs(step_pairs)
+        # 二维表品名自洽（2.4.9）：仅在未启用 namecheck 时判定（namecheck 的
+        # 同 sheet 冲突口径已覆盖：C5 与 D5:H5 不一致属「二维表品名」四类判定）。
+        for r in (rows if not nc_result else []):
             nv = r.get('name_variants') or []
             if len(nv) > 1:
                 # 直观展示改了什么：抽两段写法的差异片段，写成「旧→新」。
@@ -443,6 +499,8 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
             pass  # 光度矩阵核对是增强项，解析失败不影响主核对
         step_hard = fivestep.apply_to_result(res, step_findings)
         for f in step_findings:
+            if not f.get('minority'):
+                continue  # namecheck findings 无少数派定位，其证据已进 notes
             res.notes.append('【%s】%s（少数派：%s）' % (
                 f['step_name'], f['detail'], '、'.join(f['minority']) or '未定位'))
 
