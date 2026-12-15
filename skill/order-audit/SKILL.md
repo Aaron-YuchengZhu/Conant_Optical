@@ -3,7 +3,8 @@ name: order-audit
 description: Audit optical lens orders from multiple customers via profiles by mapping product names across PO, internal task sheet (merge sheet) and PI/CI invoice, checking same product, quantity match and invoice price correctness. Use for 核价, 品名映射 or PI/PO/二维表 checks. Do not use to create invoices.
 ---
 
-> 版本：2.5.4（全 Python 迁移·阶段 3：三条 legacy 独有光度规则进 Python 线——3.2 PO 极性→镜像侧别（po_polarity：PO 全负=minus 片数应填左臂/全正=plus 填右臂，混合/无矩阵不硬判，实况 HKO PO 是 SPH 负×CYL 正交叉 mixed 不触发）；3.3 光度列符号异常（check_header_gradient 负→0→正梯度校验，默认镜像模板抑制，--strict-power-layout 审计所有表头并记入 manifest）；3.4 小计与明细光度错位（同列小计有值明细空+明细有值小计空，legacy 同文案同位置）。28/32 报告与 legacy 基线逐字节一致（正常数据零误报），构造副本三条规则验收全过，legacy 双门槛零漂移）
+> 版本：2.5.5（阶段 3 保真度补丁：镜像区位置列补文件名前缀、3.3/3.4 证据文案与 legacy 逐字节对齐、PO/PI 合计来源差异按 legacy 口径出条；28/32 逐字节零漂移，legacy 双门槛 1/12 复跑通过）
+> 2.5.4（全 Python 迁移·阶段 3：三条 legacy 独有光度规则进 Python 线——3.2 PO 极性→镜像侧别（po_polarity：PO 全负=minus 片数应填左臂/全正=plus 填右臂，混合/无矩阵不硬判，实况 HKO PO 是 SPH 负×CYL 正交叉 mixed 不触发）；3.3 光度列符号异常（check_header_gradient 负→0→正梯度校验，默认镜像模板抑制，--strict-power-layout 审计所有表头并记入 manifest）；3.4 小计与明细光度错位（同列小计有值明细空+明细有值小计空，legacy 同文案同位置）。28/32 报告与 legacy 基线逐字节一致（正常数据零误报），构造副本三条规则验收全过，legacy 双门槛零漂移）
 >
 > 2.5.3（全 Python 迁移·阶段 2：数量/价格勾稽进 Python 线——新增 `qtycheck.py` 完整移植 legacy Get-SheetQty 三重校验（SUB 小计行/数量标签/明细矩阵逐列求和，含 5000 单列上限与镜像对配对）+ 双光矩阵 PO 逐格（ADD/Base 编码 202→200）+ Describe 数量文案正则；价格勾稽换 Convert-Num 数字解析（逗号小数 `2,50`）并出「PI发票金额实为X应为Y」硬判定；订单号回退二维表所在子文件夹名。32 单 12 行与 legacy 基线逐字节一致（含 4 条数量 issue），28 单逐字节一致，泛化 LA-722 金额 800/4665.5 复现，双门槛零漂移）
 >

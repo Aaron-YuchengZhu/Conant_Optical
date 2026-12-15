@@ -516,8 +516,25 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
                            if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
                            and os.path.basename(f) not in _inv_srcs
                            and _order_no in os.path.basename(f)]
+            # 跨单据合计口径（legacy L2215）：有 PO 用 PO 数量，否则退回 PI。
+            _po_qty = sum(float(ln.qty or 0) for g in (po_groups or []) for ln in g.lines) \
+                if po_groups else None
+            if not _po_qty and _po_files_q:
+                # 矩阵型 PO 进不了 po_groups：legacy 用 PO 光度矩阵数字格合计当数量
+                try:
+                    from . import power_matrix as _pm
+                    for _pf in _po_files_q:
+                        _mx = _pm.parse_po_matrix(_pf)
+                        if _mx and _mx.get('cells'):
+                            _po_qty = sum(_mx['cells'].values())
+                            break
+                except Exception:
+                    pass
+            _src_qty = _po_qty if _po_qty else (iv.total_qty if iv.total_qty is not None else None)
             qty_findings, qty_notes = qtycheck.check_order_qty(
-                mf, po_files=_po_files_q, strict=strict_power_layout)
+                mf, po_files=_po_files_q, strict=strict_power_layout,
+                source_qty=_src_qty,
+                source_name='PO' if _po_qty else 'PI')
             step_findings.extend(qty_findings)
             for _n in qty_notes:
                 res.notes.append('【需确认】' + _n)

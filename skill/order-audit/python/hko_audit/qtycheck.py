@@ -502,8 +502,13 @@ def _describe_qty(detail):
     return uniq
 
 
-def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
+def check_order_qty(mf, po_files=None, strict=False, profile='hko',
+                    source_qty=None, source_name='PO'):
     """一个订单的二维表数量判定 + 三条光度规则；返回 (findings, notes)。
+
+    source_qty/source_name：跨单据合计比对口径（legacy L2215-2264）。
+    PO 存在时用 PO 数量，否则退回 PI；与二维表 sheet 有效数量（SUB 优先）
+    不等时追加「合计：来源X A、二维表 B，少/多 N」一条。
 
     findings 与 legacy 数量 issue 同构（每单最多一条硬判定）：
       {'step_name': '二维表填位', 'level': '不一致', 'detail': 最终文案,
@@ -521,7 +526,9 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
     qty_warnings = []
     power_findings = []
     mirror_items = []
+    sheet_eff_qtys = []  # legacy $mergeSheets[].Qty：SUB 优先 → 标签 → 明细合计
     merge_dv, dv_base_rows, dv_add_cols = {}, {}, {}
+    merge_leaf = os.path.basename(mf)
     for sname, rows in sheets.items():
         sname = re.sub(r'^#', '', sname)
         if '每套' in sname or '套数' in sname:
@@ -530,6 +537,12 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
             info = sheet_qty(rows, strict=strict, profile=profile)
         except Exception:
             continue
+        eff = (info['sub_qty'] if info['sub_qty'] is not None and info['sub_qty'] > 0
+               else info['label_qty'] if info['label_qty'] is not None and info['label_qty'] > 0
+               else info['matrix_sum'] if info['matrix_found'] and info['matrix_sum'] > 0
+               else None)
+        if eff is not None:
+            sheet_eff_qtys.append(eff)
         if info['row_capped']:
             qty_warnings.append('%s 数据超过 2000 行，仅核对前 2000 行' % sname)
         if info['label_conflict']:
@@ -540,18 +553,24 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
                 sname, '、'.join(info['bad_cells'])))
         # 3.3 光度列符号异常 / 3.4 小计与明细光度错位
         if info['power_header_issue']:
+            # legacy audit.ps1 L2429：Detail = sheet：issue；表头：evidence。
             power_findings.append({
                 'step_name': '光度正负', 'level': '不一致',
                 'detail': '光度列符号或顺序与客户PO不一致；请核对列顺序后重跑',
-                'should': '—', 'actual': info['power_header_issue'],
+                'should': '—',
+                'actual': '%s：%s；表头：%s' % (
+                    sname, info['power_header_issue'], info['power_header_evidence']),
                 'locations': ['%s / %s' % (sname, info['power_header_location'])],
                 'evidence': info['power_header_evidence'],
             })
         if info['subtotal_power_issue']:
+            # legacy audit.ps1 L2438：Detail = sheet：issue；证据：evidence。
             power_findings.append({
                 'step_name': '光度正负', 'level': '不一致',
                 'detail': '小计行与明细矩阵光度列未对齐；请对齐后重跑',
-                'should': '—', 'actual': info['subtotal_power_issue'],
+                'should': '—',
+                'actual': '%s：%s；证据：%s' % (
+                    sname, info['subtotal_power_issue'], info['subtotal_power_evidence']),
                 'locations': ['%s / %s' % (sname, info['subtotal_power_location'])],
                 'evidence': info['subtotal_power_evidence'],
             })
@@ -630,7 +649,9 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
             'step_name': '光度正负', 'level': '不一致',
             'detail': '二维表光度区实为「%s」，应为「%s」' % (actual, should),
             'should': should, 'actual': actual,
-            'locations': ['%s / %s → %s' % (sname, src_rng, dst_rng)],
+            # legacy audit.ps1 L2420：Location = 文件名 / sheet / src → dst
+            'locations': ['%s / %s / %s → %s' % (
+                merge_leaf, sname, src_rng, dst_rng)],
         })
 
     for w in qty_warnings:
@@ -656,11 +677,20 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
             dv_diffs.append({'base': b_key, 'add': a_key, 'merge': mv, 'po': pv,
                              'cell': cell_ref, 'delta': abs(pv - mv)})
 
-    if not mismatch_details and not dv_diffs:
+    # 跨单据合计：legacy L2215-2264，PO 优先、无 PO 用 PI；与二维表 sheet
+    # 有效数量（SUB 优先）比对。双光逐格已能定位时不再追加合计一条。
+    merge_qty_total = sum(sheet_eff_qtys) if sheet_eff_qtys else None
+    ext_diff = None
+    if (source_qty is not None and merge_qty_total is not None
+            and abs(float(source_qty) - merge_qty_total) > 1e-4):
+        ext_diff = float(source_qty) - merge_qty_total
+
+    if not mismatch_details and not dv_diffs and ext_diff is None:
         return power_findings, notes
 
     matrix_label_mismatch = bool(mismatch_details)
     qty_items = []
+    qty_extra = 0
     qty_evidence = []
     for b in mismatch_briefs:
         if len(qty_items) < 2:
@@ -683,6 +713,16 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
             dd['base'], dd['add'], pos, _fmt(dd['po']), _fmt(dd['merge']), _fmt(dd['delta']))
         dv_evidence.append(ev)
     qty_evidence += dv_evidence
+    if ext_diff is not None and not dv_diffs:
+        dir_txt = ('少 %s' % _fmt(abs(ext_diff))) if ext_diff > 0 \
+            else ('多 %s' % _fmt(abs(ext_diff)))
+        if len(qty_items) < 3:
+            qty_items.append('合计：来源%s %s、二维表 %s，%s' % (
+                source_name, _fmt(source_qty), _fmt(merge_qty_total), dir_txt))
+        else:
+            qty_extra += 1  # legacy $qtyExtraCount
+        qty_evidence.append('合计：来源%s %s 副，二维表 %s 副' % (
+            source_name, _fmt(source_qty), _fmt(merge_qty_total)))
 
     # ---- 三段式 detail（legacy qtyLead/qtyItems/guide），供 Describe 正则抽取 ----
     lead_parts = []
@@ -691,6 +731,8 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
             len(dv_diffs), _fmt(sum(d['delta'] for d in dv_diffs))))
     if matrix_label_mismatch:
         lead_parts.append('内部小计与明细不等')
+    if ext_diff is not None and not dv_diffs:
+        lead_parts.append('合计差 %s 副' % _fmt(abs(ext_diff)))
     lead = '数量对不上：' + '、'.join(lead_parts) if lead_parts else '数量对不上'
 
     def _delta_key(item):
@@ -700,7 +742,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
     sorted_items = sorted(qty_items, key=_delta_key, reverse=True)
     marks = '①②③④⑤⑥⑦⑧⑨'
     num_txt = ['%s %s' % (marks[i], it) for i, it in enumerate(sorted_items[:3])]
-    extra = max(0, len(sorted_items) - 3)
+    extra = max(0, len(sorted_items) - 3) + qty_extra
     if extra:
         num_txt.append('另 %d 处见 Excel「问题清单」页' % extra)
     guide = ('请核对上方 %d 处，改完告诉我重跑。' % len(sorted_items)
@@ -710,7 +752,6 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
         detail = detail[:297] + '…'
 
     msgs = _describe_qty(detail)
-    merge_leaf = os.path.basename(mf)
     locations = [' / '.join([merge_leaf] + [e for e in qty_evidence[:3] if e])]
     if msgs:
         texts = []
