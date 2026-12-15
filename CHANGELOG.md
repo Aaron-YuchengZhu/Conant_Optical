@@ -4,6 +4,15 @@
 
 ---
 
+## [2.5.4] — 2026-12-15
+
+全 Python 迁移·阶段 3（光度规则补齐，迁移清单见工作区 `迁移清单_Python统一路线.md`；3.1 光度矩阵实时核对已在 2.5.0 完成）。三条 legacy 独有光度规则进 Python 线：
+
+- **3.2 PO 极性→镜像侧别**：`power_matrix.po_polarity`（legacy `Get-PoPolarity` L409–437 同口径：PO 光度标签全负=minus/全正=plus/混合=mixed/无=unknown）；`qtycheck.sheet_qty` 计算镜像 `(-/+)` 中心列左右臂明细分格；`check_order_qty` 按 PO 极性判定——minus 报右侧臂、plus 报左侧臂，目标格按中心列镜像（`2×中心列−源列`），出「二维表光度区实为「数量N在src」，应为「数量N在dst」」（环节=光度正负）。unknown/mixed 不硬判。实况：HKO 真实 PO 是 SPH 负×CYL 正交叉矩阵（mixed），该规则在 28/32 上按设计不触发，与 legacy 生产报告一致。
+- **3.3 光度列符号异常**：`power_matrix.check_header_gradient`（legacy L628–702 同口径：零值右侧须有正光度/左侧须有负光度、负→正连续梯度、无零时两侧同向成对档位检查）；HKO 默认镜像模板策略只在「小计/明细跨列错位」作强证据时升级，新增 `--strict-power-layout` 开关（对应 legacy `-StrictPowerLayout`）审计所有表头，开关记入 manifest。
+- **3.4 小计与明细光度错位**：非镜像非双光表上同列「小计有值明细空」+「明细有值小计空」→ `小计与明细光度错位：小计有值但明细为空 X/Y；明细有值但小计为空 A/B`（legacy L705–721 同文案同位置格式）。
+- 回归（全部用副本，原始数据未动）：28/32 报告与 legacy 基线**逐字节一致**（三条规则在正常数据零误报）；构造副本验收——3.2 纯 minus PO + 片数落右臂 → 报「二维表光度区实为「数量8在H…」，应为「…B…」」；3.3 乱序表头默认抑制、`--strict-power-layout` 报出且位置/证据格准确；3.4 跨列错位报出（2611461 历史光度两类 issue 同型复现）；32 单 2611140 双光矩阵判定不丢失；no-mapping 与 2.5.3 一致；strict 全量真实数据零误报；legacy 双门槛 Issues 1/12 零漂移。
+
 ## [2.5.3] — 2026-12-15
 
 全 Python 迁移·阶段 2（数量/价格勾稽，迁移清单见工作区 `迁移清单_Python统一路线.md`）。新增 `python/hko_audit/qtycheck.py`（约 590 行，legacy `audit.ps1` Get-SheetQty L439–845 + 双光矩阵 PO 侧 L1662–1712 + 跨单据比对 L2200–2254 + Describe 数量文案 L152–167 的完整移植）：

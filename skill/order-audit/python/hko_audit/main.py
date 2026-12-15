@@ -42,7 +42,7 @@ def _group_from_docproc_rows(rows, source):
 def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=False,
                   baseline=None, accept_baseline=False,
                   mapping_file=None, accept_mapping_baseline=False,
-                  mapping_baseline=None):
+                  mapping_baseline=None, strict_power_layout=False):
     """核对一个订单包，返回 (results, manifest_info)。
 
     preprocess=True 时，先用文档处理层把包内 PDF/图片/截图规整成 PO 行，
@@ -54,7 +54,7 @@ def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=F
     """
     results, manifest = _audit_package_inner(
         pkg_dir, out_dir, root_dir, def_orders, preprocess,
-        mapping_file=mapping_file)
+        mapping_file=mapping_file, strict_power_layout=strict_power_layout)
     try:
         _apply_global_rules(pkg_dir, out_dir, root_dir, results, manifest,
                             baseline=baseline, accept_baseline=accept_baseline,
@@ -278,7 +278,8 @@ def _apply_global_rules(pkg_dir, out_dir, root_dir, results, manifest,
 
 
 def _audit_package_inner(pkg_dir, out_dir, root_dir=None, def_orders=None,
-                         preprocess=False, mapping_file=None):
+                         preprocess=False, mapping_file=None,
+                         strict_power_layout=False):
     if root_dir is None:
         root_dir = os.path.dirname(os.path.abspath(pkg_dir))
 
@@ -456,12 +457,14 @@ def _audit_package_inner(pkg_dir, out_dir, root_dir=None, def_orders=None,
             mf_results, merge_meta = merge_first.try_merge_first(
                 files, early_invoices, pkg_dir, root_dir=root_dir,
                 notes=pkg_notes, po_groups=po_groups,
-                mapping_info=mapping_info)
+                mapping_info=mapping_info,
+                strict_power_layout=strict_power_layout)
             if mf_results:
                 for r in mf_results:
                     r.price_source = 'PI'
                 manifest = {
                     'package': os.path.basename(os.path.abspath(pkg_dir)),
+                    'strict_power_layout': strict_power_layout,
                     'files': roles,
                     'po_source': [os.path.relpath(f, pkg_dir) for f in
                                   by_role.get('PO_RAW', []) + by_role.get('PO_C', [])],
@@ -496,6 +499,7 @@ def _audit_package_inner(pkg_dir, out_dir, root_dir=None, def_orders=None,
 
     manifest = {
         'package': os.path.basename(os.path.abspath(pkg_dir)),
+        'strict_power_layout': strict_power_layout,
         'files': roles,
         'po_source': [os.path.relpath(f, pkg_dir) for f in po_files],
         'po_used_poc_fallback': used_poc_fallback,
@@ -652,6 +656,8 @@ def main(argv=None):
                     help='重建对照表基准指纹（同名于 legacy 开关）')
     ap.add_argument('--mapping-baseline', default=None,
                     help='对照表基准指纹文件路径（默认 app/mapping.baseline.sha256，与 legacy 共用）')
+    ap.add_argument('--strict-power-layout', action='store_true',
+                    help='审计所有光度表头符号/顺序（对应 legacy -StrictPowerLayout）')
     args = ap.parse_args(argv)
     pkg = os.path.abspath(args.package)
     out = os.path.abspath(args.out or os.path.join(pkg, '核对结果'))
@@ -664,7 +670,8 @@ def main(argv=None):
                                        if args.mapping else None,
                                        accept_mapping_baseline=args.accept_mapping_baseline,
                                        mapping_baseline=os.path.abspath(args.mapping_baseline)
-                                       if args.mapping_baseline else None)
+                                       if args.mapping_baseline else None,
+                                       strict_power_layout=args.strict_power_layout)
     j = report.write_json({'manifest': manifest, 'results': [r.__dict__ for r in results]}, out)
     # 交付只出核对报告（与 legacy 同格式，6 列单页）；中间表默认不输出。
     rep = report.write_audit_report(results, out, manifest)

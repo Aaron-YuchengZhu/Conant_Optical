@@ -15,6 +15,7 @@ import os
 import re
 
 from .excel import read_sheets, cell_text
+from . import power_matrix
 
 _MAX_ROWS = 2000
 _RE_FIRST_NUM = re.compile(r'[+]?\d+(\.\d+)?')
@@ -99,8 +100,8 @@ def _after_label(cells, targets):
     return ''
 
 
-def sheet_qty(rows):
-    """Get-SheetQty 移植：单个 sheet 的三重数量校验。"""
+def sheet_qty(rows, strict=False, profile='hko'):
+    """Get-SheetQty 移植：单个 sheet 的三重数量校验 + 三条光度规则。"""
     total_rows_all = len(rows)
     rows = rows[:_MAX_ROWS]
     total_rows = len(rows)
@@ -114,6 +115,12 @@ def sheet_qty(rows):
         'bad_cells': [], 'row_capped': False,
         'cell_qty': {}, 'base_rows': {}, 'add_cols': {},
         'matrix_sum': 0.0, 'mirror_center': -1,
+        'mirror_left_qty': 0.0, 'mirror_right_qty': 0.0,
+        'mirror_left_cells': [], 'mirror_right_cells': [],
+        'power_header_issue': '', 'power_header_location': '',
+        'power_header_evidence': '',
+        'subtotal_power_issue': '', 'subtotal_power_location': '',
+        'subtotal_power_evidence': '',
         'col_mismatch': False,
         'col_diffs': [], 'col_diff_locs': [], 'col_diff_briefs': [],
         'sum_diff_text': '', 'mismatch': False,
@@ -240,6 +247,69 @@ def sheet_qty(rows):
             if re.fullmatch(r'\(\s*[-+]\s*/\s*[-+]\s*\)', _cell_at(rows, info['header_row'], c)):
                 info['mirror_center'] = c
                 break
+
+    # ---- 镜像左右臂数量/单元格（3.2 PO 极性→镜像侧别） ----
+    if info['mirror_center'] > 0:
+        mc = info['mirror_center']
+        left_cols = [c for c in info['qty_cols'] if c < mc]
+        right_cols = sorted((c for c in info['qty_cols'] if c > mc), reverse=True)
+        for c in left_cols:
+            info['mirror_left_qty'] += info['matrix_col_sum'].get(c, 0)
+            info['mirror_left_cells'] += info['matrix_cells'].get(c, [])
+        for c in right_cols:
+            info['mirror_right_qty'] += info['matrix_col_sum'].get(c, 0)
+            for txt in info['matrix_cells'].get(c, []):
+                m = re.match(r'^([A-Z]+)(\d+)=', txt)
+                if m:
+                    col_n = 0
+                    for ch in m.group(1):
+                        col_n = col_n * 26 + (ord(ch) - 64)
+                    info['mirror_right_cells'].append(
+                        {'col': col_n, 'row': m.group(2), 'text': txt})
+
+    # ---- 小计/明细跨列错位 + 光度表头梯度（3.3 / 3.4） ----
+    sub_only, detail_only, cross_column_shift = [], [], False
+    if not info['dual'] and info['mirror_center'] <= 0 and info['sub_row'] > 0:
+        for c in sorted(info['qty_cols']):
+            sv = info['sub_cols'].get(c, 0)
+            ms = info['matrix_col_sum'].get(c, 0)
+            if sv > 0 and ms <= 1e-4:
+                sub_only.append(c)
+            elif ms > 0 and sv <= 1e-4:
+                detail_only.append(c)
+        cross_column_shift = bool(sub_only and detail_only)
+    if (not info['dual'] and info['mirror_center'] <= 0 and info['matrix_found']
+            and len(info['qty_cols']) >= 4):
+        deg = []
+        for c in sorted(info['qty_cols']):
+            h = str(info['hdr_label'].get(c, '') or '').strip()
+            if re.fullmatch(r'[+-]?\d+(\.\d+)?', h):
+                deg.append((c, h, float(h), info['header_row']))
+        if len(deg) >= 4:
+            res = power_matrix.check_header_gradient(
+                deg, strict=strict, profile=profile,
+                cross_column_shift=cross_column_shift)
+            if res:
+                info['power_header_issue'] = res['issue']
+                info['power_header_location'] = res['location']
+                info['power_header_evidence'] = res['evidence']
+    if cross_column_shift:
+        sub_txt = '/'.join(_col_letter(c) for c in sub_only)
+        det_txt = '/'.join(_col_letter(c) for c in detail_only)
+        sub_labels = '、'.join(
+            '%s（%s）' % (_col_letter(c), str(info['hdr_label'].get(c, '') or '').strip())
+            for c in sub_only)
+        det_labels = '、'.join(
+            '%s（%s）' % (_col_letter(c), str(info['hdr_label'].get(c, '') or '').strip())
+            for c in detail_only)
+        info['subtotal_power_issue'] = (
+            '小计与明细光度错位：小计有值但明细为空 %s；明细有值但小计为空 %s'
+            % (sub_txt, det_txt))
+        info['subtotal_power_location'] = '小计 %s%d；明细 %s%d:%d' % (
+            sub_txt, info['sub_row'], det_txt, info['header_row'] + 1,
+            max(info['header_row'] + 1, info['sub_row'] - 1))
+        info['subtotal_power_evidence'] = (
+            '小计列：%s；明细列：%s' % (sub_labels, det_labels))
 
     # ---- 逐列对比：SUB vs 明细求和（双光无每列小计，跳过） ----
     mirror_pairs = []
@@ -432,8 +502,8 @@ def _describe_qty(detail):
     return uniq
 
 
-def check_order_qty(mf, po_files=None):
-    """一个订单的二维表数量判定；返回 (findings, notes)。
+def check_order_qty(mf, po_files=None, strict=False, profile='hko'):
+    """一个订单的二维表数量判定 + 三条光度规则；返回 (findings, notes)。
 
     findings 与 legacy 数量 issue 同构（每单最多一条硬判定）：
       {'step_name': '二维表填位', 'level': '不一致', 'detail': 最终文案,
@@ -449,13 +519,15 @@ def check_order_qty(mf, po_files=None):
         return [], notes
     mismatch_details, mismatch_locs, mismatch_briefs = [], [], []
     qty_warnings = []
+    power_findings = []
+    mirror_items = []
     merge_dv, dv_base_rows, dv_add_cols = {}, {}, {}
     for sname, rows in sheets.items():
         sname = re.sub(r'^#', '', sname)
         if '每套' in sname or '套数' in sname:
             continue  # 辅助页（每套数量）与小计 sheet 内容相同，计入会翻倍
         try:
-            info = sheet_qty(rows)
+            info = sheet_qty(rows, strict=strict, profile=profile)
         except Exception:
             continue
         if info['row_capped']:
@@ -466,6 +538,25 @@ def check_order_qty(mf, po_files=None):
         if info['bad_cells']:
             qty_warnings.append('%s 矩阵有无法当片数解析的值：%s' % (
                 sname, '、'.join(info['bad_cells'])))
+        # 3.3 光度列符号异常 / 3.4 小计与明细光度错位
+        if info['power_header_issue']:
+            power_findings.append({
+                'step_name': '光度正负', 'level': '不一致',
+                'detail': '光度列符号或顺序与客户PO不一致；请核对列顺序后重跑',
+                'should': '—', 'actual': info['power_header_issue'],
+                'locations': ['%s / %s' % (sname, info['power_header_location'])],
+                'evidence': info['power_header_evidence'],
+            })
+        if info['subtotal_power_issue']:
+            power_findings.append({
+                'step_name': '光度正负', 'level': '不一致',
+                'detail': '小计行与明细矩阵光度列未对齐；请对齐后重跑',
+                'should': '—', 'actual': info['subtotal_power_issue'],
+                'locations': ['%s / %s' % (sname, info['subtotal_power_location'])],
+                'evidence': info['subtotal_power_evidence'],
+            })
+        if info['mirror_center'] > 0:
+            mirror_items.append((sname, info))
         if info['mismatch']:
             if info['col_diffs']:
                 mismatch_details.append('「%s」%s' % (sname, '；'.join(info['col_diffs'])))
@@ -486,6 +577,62 @@ def check_order_qty(mf, po_files=None):
                 dv_base_rows.setdefault(k, r)
             for k, letter in info['add_cols'].items():
                 dv_add_cols.setdefault(k, letter)
+    # ---- 3.2 PO 极性 → 镜像侧别（PO 是唯一真相源，unknown/mixed 不硬判） ----
+    polarity = 'unknown'
+    for pf in (po_files or []):
+        try:
+            p = power_matrix.po_polarity(power_matrix.parse_po_matrix(pf))
+        except Exception:
+            p = 'unknown'
+        if p != 'unknown':
+            polarity = p
+            break
+
+    def _cell_ref(txt):
+        m = re.match(r'^([A-Z]+)(\d+)=', str(txt))
+        if not m:
+            return None
+        n = 0
+        for ch in m.group(1):
+            n = n * 26 + (ord(ch) - 64)
+        return {'col': n, 'row': m.group(2)}
+
+    for sname, info in mirror_items:
+        if polarity not in ('minus', 'plus') or info['mirror_center'] <= 0:
+            continue
+        if polarity == 'minus':
+            bad_qty = info['mirror_right_qty']
+            bad_cells = info['mirror_right_cells']
+            side = '右侧镜像区（负片应填左侧）'
+        else:
+            bad_qty = info['mirror_left_qty']
+            bad_cells = [x for x in (_cell_ref(t) for t in info['mirror_left_cells']) if x]
+            side = '左侧镜像区（正片应填右侧）'
+        if bad_qty <= 1e-4 or not bad_cells:
+            continue
+        mc = info['mirror_center']
+        pairs = [(c, 2 * mc - c['col']) for c in bad_cells if 2 * mc - c['col'] >= 1]
+        if not pairs:
+            continue
+        srcs = ['%s%s' % (_col_letter(c['col']), c['row']) for c, _d in pairs]
+        dsts = ['%s%s' % (_col_letter(d), c['row']) for c, d in pairs]
+        rows = [c['row'] for c, _d in pairs]
+        multi = len(set(rows)) > 1
+        src_letter = re.match(r'([A-Z]+)', srcs[0]).group(1)
+        dst_letter = re.match(r'([A-Z]+)', dsts[0]).group(1)
+        src_rng = ('%s%s:%s%s' % (src_letter, rows[0], src_letter, rows[-1])
+                   if multi else srcs[0])
+        dst_rng = ('%s%s:%s%s' % (dst_letter, rows[0], dst_letter, rows[-1])
+                   if multi else dsts[0])
+        actual = '数量%s在%s' % (_fmt(bad_qty), src_rng)
+        should = '数量%s在%s' % (_fmt(bad_qty), dst_rng)
+        power_findings.append({
+            'step_name': '光度正负', 'level': '不一致',
+            'detail': '二维表光度区实为「%s」，应为「%s」' % (actual, should),
+            'should': should, 'actual': actual,
+            'locations': ['%s / %s → %s' % (sname, src_rng, dst_rng)],
+        })
+
     for w in qty_warnings:
         notes.append(w)
 
@@ -510,7 +657,7 @@ def check_order_qty(mf, po_files=None):
                              'cell': cell_ref, 'delta': abs(pv - mv)})
 
     if not mismatch_details and not dv_diffs:
-        return [], notes
+        return power_findings, notes
 
     matrix_label_mismatch = bool(mismatch_details)
     qty_items = []
@@ -584,4 +731,4 @@ def check_order_qty(mf, po_files=None):
         findings = [{'step_name': '二维表填位', 'level': '需人工复核',
                      'detail': '数量差异未能定位；请按原单核对数量后重跑',
                      'should': '—', 'actual': '—', 'locations': locations}]
-    return findings, notes
+    return power_findings + findings, notes

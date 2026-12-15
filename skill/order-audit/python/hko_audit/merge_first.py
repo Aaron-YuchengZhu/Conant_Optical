@@ -308,7 +308,7 @@ def _check_po_to_merge(po_groups, merge_rows, res, pkg_dir, notes=None, merge_fi
 
 
 def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_groups=None,
-                    mapping_info=None):
+                    mapping_info=None, strict_power_layout=False):
     """二维表优先路径（客户 PO 为准 → 核二维表 → 核 PI）。
 
     判定口径（已实测：21/21 有二维表的包，R5 数量合计 == PI 总量）：
@@ -516,7 +516,8 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
                            if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
                            and os.path.basename(f) not in _inv_srcs
                            and _order_no in os.path.basename(f)]
-            qty_findings, qty_notes = qtycheck.check_order_qty(mf, po_files=_po_files_q)
+            qty_findings, qty_notes = qtycheck.check_order_qty(
+                mf, po_files=_po_files_q, strict=strict_power_layout)
             step_findings.extend(qty_findings)
             for _n in qty_notes:
                 res.notes.append('【需确认】' + _n)

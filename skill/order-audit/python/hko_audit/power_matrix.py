@@ -191,3 +191,94 @@ def compare(po_matrix, merge_matrix):
     # 且同一订单可能拆多张 PO，逐格数量对不齐是常态，报出来全是误报。
     # 数量核对由 R5 表头数量 ↔ PI 总量那一段负责。
     return findings
+
+
+def po_polarity(matrix):
+    """legacy Get-PoPolarity：PO 光度标签全负=minus、全正=plus、混合=mixed。"""
+    if not matrix:
+        return 'unknown'
+    vals = []
+    for axis in ('sph_set', 'cyl_set'):
+        for lab in (matrix.get(axis) or ()):
+            try:
+                n = float(lab)
+            except (TypeError, ValueError):
+                continue
+            if abs(n) > 1e-4:
+                vals.append(n)
+    if not vals:
+        return 'unknown'
+    neg = any(n < 0 for n in vals)
+    pos = any(n > 0 for n in vals)
+    if neg and not pos:
+        return 'minus'
+    if pos and not neg:
+        return 'plus'
+    return 'mixed'
+
+
+def check_header_gradient(deg_cells, strict=False, profile='hko',
+                          cross_column_shift=False):
+    """legacy Get-SheetQty 光度表头语义校验（L628-702）纯函数版。
+
+    deg_cells = [(col:int, label:str, value:float, row:int), ...] 已按列升序。
+    返回 None 或 dict(issue, location, evidence)。HKO 历史模板默认只把
+    「小计/明细跨列错位」当强证据；strict=True 才审计所有表头。
+    """
+    if not deg_cells or len(deg_cells) < 4:
+        return None
+    reason = ''
+    zero_index = -1
+    for i, cell in enumerate(deg_cells):
+        v = cell[2]
+        if abs(v) < 1e-4:
+            zero_index = i
+            break
+    if zero_index >= 0:
+        left = deg_cells[:zero_index]
+        right = deg_cells[zero_index + 1:]
+        if len(right) >= 2 and not any(c[2] > 1e-4 for c in right):
+            reason = '零值右侧应有正光度，当前 %d 列均不是正数' % len(right)
+        elif len(left) >= 2 and not any(c[2] < -1e-4 for c in left):
+            reason = '零值左侧应有负光度，当前 %d 列均不是负数' % len(left)
+    if not reason:
+        for i in range(1, len(deg_cells)):
+            prev, cur = deg_cells[i - 1][2], deg_cells[i][2]
+            if cur < prev - 1e-4:
+                reason = '光度表头不是由负到正的连续梯度（%s → %s）' % (
+                    deg_cells[i - 1][1], deg_cells[i][1])
+                break
+    if not reason and zero_index < 0:
+        neg_n = sum(1 for c in deg_cells if c[2] < -1e-4)
+        pos_n = sum(1 for c in deg_cells if c[2] > 1e-4)
+        if neg_n >= 2 and pos_n == 0:
+            groups = {}
+            for c in deg_cells:
+                a = round(abs(c[2]), 2)
+                groups[a] = groups.get(a, 0) + 1
+            if sum(1 for n in groups.values() if n > 1) >= 2:
+                reason = '两侧光度同向且存在成对重复档位，缺少 0 和正侧'
+    if reason and profile == 'hko' and not cross_column_shift and not strict:
+        return None  # 白色镜像列模板的默认抑制口径
+    if not reason:
+        return None
+    first, last = deg_cells[0], deg_cells[-1]
+    return {
+        'issue': '光度列符号异常：%s' % reason,
+        'location': '%s%d:%s%d' % (_letter(first[0]), _row_of(first),
+                                   _letter(last[0]), _row_of(last)),
+        'evidence': '、'.join('%s%d=%s' % (_letter(c[0]), _row_of(c), c[1])
+                              for c in deg_cells),
+    }
+
+
+def _letter(n):
+    s = ''
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _row_of(cell):
+    return cell[3] if len(cell) > 3 else ''
