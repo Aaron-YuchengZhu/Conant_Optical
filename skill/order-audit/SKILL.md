@@ -3,7 +3,9 @@ name: order-audit
 description: Audit optical lens orders from multiple customers via profiles by mapping product names across PO, internal task sheet (merge sheet) and PI/CI invoice, checking same product, quantity match and invoice price correctness. Use for 核价, 品名映射 or PI/PO/二维表 checks. Do not use to create invoices.
 ---
 
-> 版本：2.5.0（结构性升级。① 光度矩阵实时核对：解析客户采购单 PO 的 SPH/CYL 光度矩阵（×100 整数）与二维表矩阵，逐项比对符号翻转，检出「列头 -2.00→+2.00」这类多版未修的篡改，不再只靠 baseline 哈希；② 统一入口 `app/router.py` 自动选路：标准表/规整 HKO 批量走 legacy、有原始 PO 的走 Python，两路都只交付同一份 6 列单页 `核对报告.xlsx`；③ 问题文案直观化：直径写「75→70」、缺失写「MR-8缺失/UV++缺失」、光度写「符号翻转：-2.00→+2.00」。继承 2.4.x 五步判定与报告规范；HKO 28/32 legacy 硬门槛零漂移）
+> 版本：2.5.1（全 Python 迁移·阶段 0：Python 线补齐基线机制四规则——①文件基准比对（首次建基准，删除/SHA256 变化出「文件变动」，新增只记说明；`--baseline`/`--accept-baseline`）②对照表基准（换表跳过，`--accept-mapping-baseline`）③同一订单多张发票（单据重复）④缺 PI 豁免（无 PI 单不报价格错，软文案「缺 PI/CI 发票，数量和金额未核；请补发票或确认本单不出 PI」）。四类软问题挂 steps「需确认」进核对报告，两线同口径。28/32 硬门槛零漂移，光度符号篡改双机制检出（实时矩阵+基线））
+>
+> 2.5.0（结构性升级。① 光度矩阵实时核对：解析客户采购单 PO 的 SPH/CYL 光度矩阵（×100 整数）与二维表矩阵，逐项比对符号翻转，检出「列头 -2.00→+2.00」这类多版未修的篡改，不再只靠 baseline 哈希；② 统一入口 `app/router.py` 自动选路：标准表/规整 HKO 批量走 legacy、有原始 PO 的走 Python，两路都只交付同一份 6 列单页 `核对报告.xlsx`；③ 问题文案直观化：直径写「75→70」、缺失写「MR-8缺失/UV++缺失」、光度写「符号翻转：-2.00→+2.00」。继承 2.4.x 五步判定与报告规范；HKO 28/32 legacy 硬门槛零漂移）
 
 # 订单三方核查（PO / 二维表 / 发票）
 
@@ -22,6 +24,8 @@ python app/router.py <订单包目录> -o <输出目录> [--mapping 对照表.xl
 选路规则：① 已填写标准表 → legacy `-Mode standard`；② 规整 HKO 批量（≥2 张合并二维表）→ legacy `-Mode legacy`（需 `--mapping` 指向客户品名对照表）；③ 有原始 PO 的单包 → Python `run_audit.py`。legacy 报告从 `out/legacy/` 复制到 `out/` 根，standard 结果转成同格式，交付位置统一。
 
 旧入口 `run_audit.py <目录>` 仍可用（强制 Python 线），默认已改为输出 `核对报告.xlsx`，`--keep-intermediate` 才保留中间表。PowerShell 两条路线冻结为 legacy 基线（HKO 28/32 硬门槛回归用）。
+
+基线机制（2.5.1 起 Python 线同口径）：首次运行在输出目录建 `audit_baseline.json`（逐文件 SHA256），此后每次比对——文件删除/SHA 变化出「文件变动」（需确认，带文件名+前后哈希），新增文件只记说明不计异常；确认改动预期后 `--accept-baseline` 重建。`--mapping <对照表>` 显式指定品名对照表并启用对照表基准比对（换表自动跳过，`--accept-mapping-baseline` 重建；默认指纹文件与 legacy 共用 `app/mapping.baseline.sha256`，测试可用 `--mapping-baseline <path>` 隔离）。同一订单多张 PI →「单据重复」；无 PI 单 → 不报价格错，报「缺 PI/CI 发票，数量和金额未核；请补发票或确认本单不出 PI」。
 
 ### Python 核对路线（统一入口）
 

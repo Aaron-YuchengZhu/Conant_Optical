@@ -1,10 +1,19 @@
 """命令行入口：python -m hko_audit <订单包目录> [-o 输出目录] [--root 泛化集根目录]"""
 import os
+import re
 import sys
 import json
 import argparse
 
 from . import classify, po, pi, mapping, checker, report
+
+# 订单号抽取（与 legacy audit.ps1 / profiles 的 orderPattern 一致）
+_ORDER_RE = re.compile(r'[A-Za-z]{2,8}-[A-Za-z]{2,4}-\d{5,9}')
+
+
+def _order_id(name):
+    m = _ORDER_RE.search(os.path.basename(name or ''))
+    return m.group(0).upper() if m else ''
 
 
 def _ok_regular(pf):
@@ -30,12 +39,183 @@ def _group_from_docproc_rows(rows, source):
     return list(groups.values())
 
 
-def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=False):
+def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=False,
+                  baseline=None, accept_baseline=False,
+                  mapping_file=None, accept_mapping_baseline=False,
+                  mapping_baseline=None):
     """核对一个订单包，返回 (results, manifest_info)。
 
     preprocess=True 时，先用文档处理层把包内 PDF/图片/截图规整成 PO 行，
     作为 PO 源候选（标注「文档处理层规整」），聊天截图产物仅作规格补充。
+
+    阶段 0（全 Python 迁移）：内核核对完成后统一做全局规则——
+    文件基准比对（0.1）、对照表基准（0.2）、同一订单多张发票（0.3）、
+    缺 PI 豁免语义（0.4）——挂到对应订单 steps['需确认']，进核对报告。
     """
+    results, manifest = _audit_package_inner(
+        pkg_dir, out_dir, root_dir, def_orders, preprocess,
+        mapping_file=mapping_file)
+    try:
+        _apply_global_rules(pkg_dir, out_dir, root_dir, results, manifest,
+                            baseline=baseline, accept_baseline=accept_baseline,
+                            mapping_file=mapping_file,
+                            accept_mapping_baseline=accept_mapping_baseline,
+                            mapping_baseline=mapping_baseline)
+    except Exception as e:
+        manifest.setdefault('baseline', {})['error'] = '全局规则(阶段0)失败: %s' % e
+    return results, manifest
+
+
+def _evidence_path(level, fn, pkg_dir, root_dir, mapping_file):
+    """按 load_for_package 的证据级别还原对照表完整路径。"""
+    if level == '指定':
+        return mapping_file
+    if level == '包内':
+        return os.path.join(pkg_dir, fn)
+    if level == '公共对照表':
+        return os.path.join(root_dir, '对照表', fn)
+    if level == 'U8':
+        return os.path.join(root_dir, fn)
+    return ''
+
+
+def _attach_soft(res, detail, note=None):
+    """把软问题挂到订单 steps['需确认']（legacy 口径：只进需确认不进有问题）。"""
+    steps = getattr(res, 'steps', None)
+    if not isinstance(steps, dict):
+        steps = {}
+        res.steps = steps
+    cur = steps.get('需确认')
+    if cur is None:
+        cur = {'status': '需人工复核', 'detail': ''}
+        steps['需确认'] = cur
+    elif cur.get('status') in (None, '', '通过'):
+        cur['status'] = '需人工复核'
+    cur['detail'] = (cur['detail'] + '；' if cur.get('detail') else '') + detail
+    if note:
+        res.notes.append(note)
+
+
+def _order_result(results, order):
+    for r in results:
+        if getattr(r, 'order', '') and r.order == order:
+            return r
+    from .models import CheckResult
+    r = CheckResult(order=order or '（全局）')
+    r.status = '需人工复核（需确认）'
+    results.append(r)
+    return r
+
+
+def _apply_global_rules(pkg_dir, out_dir, root_dir, results, manifest,
+                        baseline=None, accept_baseline=False,
+                        mapping_file=None, accept_mapping_baseline=False,
+                        mapping_baseline=None):
+    """阶段 0 全局规则：0.1 文件基准 / 0.2 对照表基准 / 0.3 单据重复 / 0.4 缺 PI。"""
+    from . import baseline as baseline_mod
+
+    if root_dir is None:
+        root_dir = os.path.dirname(os.path.abspath(pkg_dir))
+
+    # ---- 0.3 同一订单多张发票（与 legacy 同口径：按文件名订单号分组） ----
+    pi_rows = [f for f in (manifest.get('files') or [])
+               if f.get('role') == 'PI']
+    dup_groups = {}
+    for f in pi_rows:
+        oid = _order_id(f['file'])
+        if oid:
+            dup_groups.setdefault(oid, []).append(f['file'])
+    dup_meta = []
+    for oid, names in dup_groups.items():
+        if len(names) > 1:
+            dup_meta.append({'order': oid, 'files': names})
+    if dup_meta:
+        manifest['duplicate_invoices'] = dup_meta
+        for g in dup_meta:
+            _attach_soft(
+                _order_result(results, g['order']),
+                '同一订单有多张发票（%s）；请确认使用哪张后重跑'
+                % '、'.join(g['files']),
+                note='【单据重复】同一订单有多张发票：%s' % '、'.join(g['files']))
+
+    # ---- 0.1 文件基准比对 ----
+    baseline_path = baseline or os.path.join(out_dir, 'audit_baseline.json')
+    if os.path.abspath(out_dir) != os.path.abspath(pkg_dir):
+        input_files = baseline_mod.collect_files(pkg_dir, exclude_dirs=[out_dir])
+    else:
+        input_files = baseline_mod.collect_files(pkg_dir)
+    # 文件→订单：结果订单号出现在文件名里即归该单
+    order_of = {}
+    for f in input_files:
+        hit = next((o for o in (getattr(r, 'order', '') for r in results)
+                    if o and o in os.path.basename(f)), '')
+        order_of[f] = hit
+    cur_entries = [baseline_mod._file_info(pkg_dir, f, order=order_of.get(f, ''))
+                   for f in input_files]
+    cur_map = {e['file']: e for e in cur_entries}
+    base_meta = {'path': baseline_path}
+    base_data = None if accept_baseline else baseline_mod.load(baseline_path)
+    if base_data is None:
+        baseline_mod.save(baseline_path, cur_entries)
+        base_meta.update({'created': True, 'count': len(cur_entries),
+                          'note': '已建立文件基准（%d 个文件），本次不检查文件变动'
+                                  % len(cur_entries)})
+    else:
+        findings, new_files = baseline_mod.compare(cur_map, base_data)
+        base_meta.update({'created': False, 'count': len(base_data),
+                          'new_files': new_files})
+        note = '已与基准比对（%d 个文件）' % len(base_data)
+        if new_files:
+            note += '；另有 %d 个新增文件（未在基准内，不计异常）' % len(new_files)
+        base_meta['note'] = note
+        for f in findings:
+            res = _order_result(results, f['order'])
+            if f['summary'] == '文件内容被修改':
+                detail = '「%s」内容已变化（%s → %s）；请确认改动是否预期后重跑' % (
+                    f['file'], f.get('old8', ''), f.get('new8', ''))
+            else:
+                detail = '「%s」已被删除；请确认文件被移走/改名是否预期后重跑' % f['file']
+            _attach_soft(res, detail, note='【文件变动】%s' % f['detail'])
+    manifest['baseline'] = base_meta
+
+    # ---- 0.2 对照表基准 ----
+    mapping_base_path = mapping_baseline or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'mapping.baseline.sha256')
+    mev = manifest.get('mapping_evidence') or []
+    if mapping_file:
+        cur_mapping = mapping_file
+    elif mev:
+        cur_mapping = _evidence_path(mev[0][0], mev[0][1], pkg_dir, root_dir, mapping_file)
+    else:
+        cur_mapping = ''
+    map_meta = {}
+    if cur_mapping and os.path.isfile(cur_mapping):
+        finding, note, sha = baseline_mod.check_mapping(
+            cur_mapping, mapping_base_path, accept=accept_mapping_baseline)
+        map_meta = {'file': os.path.basename(cur_mapping), 'sha256': sha[:8],
+                    'note': note}
+        if finding:
+            manifest.setdefault('mapping_baseline', map_meta)
+            _attach_soft(
+                _order_result(results, '（全局）'),
+                '对照表已改动，本次品名映射结论可能失效（%s → %s）；请确认后重跑'
+                % (finding.get('old8', ''), finding.get('new8', '')),
+                note='【基准表被改动】%s' % finding['detail'])
+        else:
+            manifest.setdefault('mapping_baseline', map_meta)
+    else:
+        manifest.setdefault('mapping_baseline', map_meta)
+
+    # ---- 0.4 缺 PI 豁免语义：无 PI 单是「未核对」不是异常 ----
+    for r in results:
+        st = getattr(r, 'status', '') or ''
+        if st in ('未核对（无对应PI）', '未核对（无 PI/可核对 PO）'):
+            _attach_soft(r, '缺 PI/CI 发票，数量和金额未核；请补发票或确认本单不出 PI')
+
+
+def _audit_package_inner(pkg_dir, out_dir, root_dir=None, def_orders=None,
+                         preprocess=False, mapping_file=None):
     if root_dir is None:
         root_dir = os.path.dirname(os.path.abspath(pkg_dir))
 
@@ -223,7 +403,12 @@ def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=F
     invoices = early_invoices  # 已在 2d 解析过，避免重复读盘
 
     # 4) 对照表
-    mapping_entries, mapping_evidence = mapping.load_for_package(pkg_dir, root_dir)
+    if mapping_file:
+        mapping_entries = mapping.load_mapping(mapping_file)
+        mapping_evidence = [('指定', os.path.basename(mapping_file),
+                             len(mapping_entries))] if mapping_entries else []
+    else:
+        mapping_entries, mapping_evidence = mapping.load_for_package(pkg_dir, root_dir)
 
     manifest = {
         'package': os.path.basename(os.path.abspath(pkg_dir)),
@@ -316,13 +501,14 @@ def audit_package(pkg_dir, out_dir, root_dir=None, def_orders=None, preprocess=F
             used_inv.add(0)
 
         if inv is None:
-            # 无 PI：数量可核（PO vs 二维表），价格未核对
+            # 无 PI：数量可核（PO vs 二维表），价格未核对（piExempt 豁免语义：
+            # 无 PI 不是异常，不报价格问题，只作需确认）
             from .models import CheckResult
             r = CheckResult(order=g.order or '未命名')
             r.status = '未核对（无对应PI）'
             r.po_qty = sum(l.qty for l in g.lines)
             r.price_source = '无'
-            r.notes.append('未找到对应 PI/CI，价格未核对（PL 装箱单忽略）')
+            r.notes.append('缺 PI/CI 发票，数量和金额未核；请补发票或确认本单不出 PI')
             results.append(r)
             continue
 
@@ -372,12 +558,29 @@ def main(argv=None):
                     help='先跑文档处理层，把 PDF/图片/截图规整成 PO 行再核对')
     ap.add_argument('--keep-intermediate', action='store_true',
                     help='保留核对中间表.xlsx（默认不输出，只交付核对报告）')
+    ap.add_argument('--baseline', default=None,
+                    help='文件基准 JSON 路径（默认 <输出目录>/audit_baseline.json）')
+    ap.add_argument('--accept-baseline', action='store_true',
+                    help='重建文件基准（确认文件改动预期后使用，同名于 legacy 开关）')
+    ap.add_argument('--mapping', default=None,
+                    help='品名对照表 xlsx（优先于三级自动发现，并启用对照表基准比对）')
+    ap.add_argument('--accept-mapping-baseline', action='store_true',
+                    help='重建对照表基准指纹（同名于 legacy 开关）')
+    ap.add_argument('--mapping-baseline', default=None,
+                    help='对照表基准指纹文件路径（默认 app/mapping.baseline.sha256，与 legacy 共用）')
     args = ap.parse_args(argv)
     pkg = os.path.abspath(args.package)
     out = os.path.abspath(args.out or os.path.join(pkg, '核对结果'))
     root = os.path.abspath(args.root) if args.root else os.path.dirname(pkg)
 
-    results, manifest = audit_package(pkg, out, root, preprocess=args.preprocess)
+    results, manifest = audit_package(pkg, out, root, preprocess=args.preprocess,
+                                       baseline=args.baseline,
+                                       accept_baseline=args.accept_baseline,
+                                       mapping_file=os.path.abspath(args.mapping)
+                                       if args.mapping else None,
+                                       accept_mapping_baseline=args.accept_mapping_baseline,
+                                       mapping_baseline=os.path.abspath(args.mapping_baseline)
+                                       if args.mapping_baseline else None)
     j = report.write_json({'manifest': manifest, 'results': [r.__dict__ for r in results]}, out)
     # 交付只出核对报告（与 legacy 同格式，6 列单页）；中间表默认不输出。
     rep = report.write_audit_report(results, out, manifest)
