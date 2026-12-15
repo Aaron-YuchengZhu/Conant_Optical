@@ -370,6 +370,8 @@ def main(argv=None):
     ap.add_argument('--root', default=None, help='泛化集根目录（含 对照表/ 与 U8 表）')
     ap.add_argument('--preprocess', action='store_true',
                     help='先跑文档处理层，把 PDF/图片/截图规整成 PO 行再核对')
+    ap.add_argument('--keep-intermediate', action='store_true',
+                    help='保留核对中间表.xlsx（默认不输出，只交付核对报告）')
     args = ap.parse_args(argv)
     pkg = os.path.abspath(args.package)
     out = os.path.abspath(args.out or os.path.join(pkg, '核对结果'))
@@ -377,9 +379,13 @@ def main(argv=None):
 
     results, manifest = audit_package(pkg, out, root, preprocess=args.preprocess)
     j = report.write_json({'manifest': manifest, 'results': [r.__dict__ for r in results]}, out)
-    x = report.write_merge_style(results, out, manifest)
+    # 交付只出核对报告（与 legacy 同格式，6 列单页）；中间表默认不输出。
+    rep = report.write_audit_report(results, out, manifest)
     print('JSON: ' + j)
-    print('XLSX: ' + x)
+    print('核对报告: ' + rep)
+    if args.keep_intermediate:
+        x = report.write_merge_style(results, out, manifest)
+        print('中间表: ' + x)
     print('订单数: %d' % len(results))
     for r in results:
         print('  %s: %s (PO %s / PI %s, 差 %s)' % (

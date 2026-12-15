@@ -1,14 +1,15 @@
-# Conant Optical — 订单三方核查工具
+# order-audit — 订单三方核查工具
 
-> skill 版本：**2.4.2**（2026-12-04） · 版本规则与逐次改动见 [CHANGELOG.md](CHANGELOG.md)
+> 当前版本 **2.5.0**（2026-12-15） · 逐次改动权威记录见 [CHANGELOG.md](CHANGELOG.md)
+> 仓库：https://github.com/Aaron-YuchengZhu/order-audit
 
-光学镜片订单的**三方核查**自动化脚本：把客户 PO、内部合并二维表、PI/CI 发票放在一起，只回答三件事——
+光学镜片订单的**三方核查**自动化 skill：把客户 PO、内部合并二维表、PI/CI 发票放在一起，只回答三件事——
 
-1. **是不是同一个产品**（品名/直径/折射率/膜层是否一致）
-2. **二维表数量是否等于来源单据**（PO）
-3. **发票金额算得对不对**（行金额 × 数量、折扣/运费/税等调整行、票面总额勾稽）
+1. **是不是同一个产品**（品名/直径/折射率/膜层/光度是否一致）
+2. **二维表数量是否等于来源单据**（客户 PO）
+3. **发票金额算得对不对**（行金额 × 数量、折扣/运费/税调整行、票面总额勾稽）
 
-不做账务判断、不替业务改数，只读原件、另存结果。
+只读原件、另存结果，不替业务改数，不做账务判断。
 
 ---
 
@@ -16,109 +17,133 @@
 
 | 路径 | 说明 |
 |---|---|
-| `skill/order-audit/` | 可直接安装使用的 skill 包（SKILL.md + 脚本 + profiles + references + python 统一入口 + 对照基准） |
+| `skill/order-audit/` | 可直接安装的 skill 包（SKILL.md + router 统一入口 + scripts + python + references + profiles） |
 | `订单核对标准化空表.xlsx` | 标准表模板（空表） |
 | `README.md` / `CHANGELOG.md` | 使用说明 / 修改记录与版本规则 |
 
-本仓库**只存工具代码、文档与空模板，不含任何真实订单数据或客户信息**。
+本仓库**只存工具代码、文档与空模板，不含任何真实订单数据或客户信息**（`.gitignore` 排除测试集、对照表、PO/PI 原件、依赖目录）。
 
 ---
 
 ## 运行环境
 
-- **PowerShell 7**（`pwsh`）；Windows 下也可双击 `run-old.cmd` 等包装。
-- **Excel COM**（仅读 `.xls` 时需要；`.xlsx` 直接解 zip 读 XML，不需要 Excel）。
-- 统一入口 `python/run_audit.py <订单目录>` 自带依赖（python 目录下的 `_vendor` / `_vendor_ocr`），干净集与脏集同一条路，无需另装第三方包。
-- 依赖目录（`_vendor` 3.5M / `_vendor_ocr` 305M）不入库 git，随交付 zip 与全局 skill 同步；从仓库 clone 后若需 OCR，先从发行包取回这两个目录。
-- PowerShell 路线为 legacy 基线，日常核对用 Python 统一入口。
+- **Python 3.8+**：主入口全部逻辑在 Python，openpyxl/xlrd 随 skill 打包（`_vendor/`），零 pip、零联网。
+- **PowerShell 7**（可选）：仅 legacy 基线路线需要；`.xls` 读取走 Excel COM，业务机需装 Excel。
+- **OCR**（可选）：RapidOCR + PyMuPDF 为独立包，仅脏件 PDF/图片/截图 `--preprocess` 时需要，不装也能做 Excel 三方核对。
+
+> 2.5.0 起推荐统一入口 `router.py`；legacy PowerShell 仅供 HKO 28/32 硬门槛回归使用。
 
 ---
 
 ## 快速开始
 
-### 统一入口（推荐）：给一个订单包目录，直接出报告
+### 统一入口（推荐，自动选路）
 
-每个订单单独一个子目录（含客户 PO + 二维表 + PI + 对照表），然后：
-
-```powershell
-python skill/order-audit/python/run_audit.py "C:\orders\EU-1076" -o "C:\orders\输出\EU-1076"
+```bash
+python skill/order-audit/router.py <订单包目录> -o <输出目录> [--mapping 客户品名对照表.xlsx]
 ```
 
-跑完在输出目录得到 `核对中间表.xlsx` + `audit_result.json`，三段核对链（A 客户PO→二维表 / B 二维表→PI / C PO→PI）各自独立出状态，报告含「环节与错误类型说明」sheet。原 PO 是脏件/截图时 A 段标「需人工核对」并附备注/图片线索，不硬猜；可加 `--preprocess` 跑内置 OCR。
+按输入自动选路，两路都只交付同一份 **6 列单页 `核对报告.xlsx`**：
 
-### legacy（PowerShell，冻结基线）
+| 输入特征 | 路线 |
+|---|---|
+| 已填写的标准表 | legacy `-Mode standard` |
+| 规整 HKO 批量（≥2 张合并二维表） | legacy `-Mode legacy`（需 `--mapping`） |
+| 有原始 PO 的单包 | Python `run_audit.py` |
 
-```powershell
-pwsh skill/order-audit/run.ps1 -Mode legacy -Root "C:\orders\这一批" -OutDir "C:\orders\输出"
+### 强制 Python 线 / 环境自检
+
+```bash
+python skill/order-audit/python/run_audit.py <订单包目录> -o <输出目录> [--preprocess]
+python skill/order-audit/python/bootstrap.py --doctor     # 应显示 openpyxl/xlrd 就绪、OCR 4/4
 ```
 
-跑完在输出目录得到 `legacy/核对报告.xlsx`——**一页**报告：开头「运行情况」（共多少单 / 有问题多少单 / 需人工复核多少单），下面问题清单（订单号 / 核对环节 / 问题 / 应为 / 实际 / 位置）。长文本自动换行、行高自适应。
+Python 线默认只出 `核对报告.xlsx`；`--keep-intermediate` 才保留 `核对中间表.xlsx`。
 
-### 指定品名对照表
-
-```powershell
-pwsh skill/order-audit/run.ps1 -Mode legacy -Root "C:\orders\这一批" `
-    -Mapping "C:\orders\客户信息汇总.xlsx" -OutDir "C:\orders\输出"
-```
-
-### 标准表路线（已填写的标准表 D 页 + PI）
+### legacy 基线（HKO 硬门槛回归用）
 
 ```powershell
-pwsh skill/order-audit/run.ps1 -Mode standard `
-    -StandardTable "C:\orders\标准表_已填.xlsx" -PI "C:\orders\PI.xlsx" `
-    -OutDir "C:\orders\输出\标准表"
+pwsh skill/order-audit/run.ps1 -Mode legacy `
+  -Root "C:\orders\这一批" -Mapping "客户信息汇总（中英文对照）.xlsx" -OutDir "C:\orders\输出"
 ```
 
-### 两条路线对照
+标准表路线：`-Mode standard -StandardTable <已填标准表> -PI <发票>`；两路对照：`-Mode compare`。
 
-```powershell
-pwsh skill/order-audit/run.ps1 -Mode compare -Root "C:\orders\这一批" `
-    -StandardTable "C:\orders\标准表_已填.xlsx" -PI "C:\orders\PI.xlsx" `
-    -OutDir "C:\orders\输出\对比"
-```
+---
 
-> 两种路线输入口径不同：老路线核对 PO + 二维表 + PI；标准表路线核对已填写的标准表 D 页 + PI。数量/问题数不能直接视为同一分母。
+## 报告格式（固定 1 页）
 
-完整参数与判定口径见 [`skill/order-audit/SKILL.md`](skill/order-audit/SKILL.md)。
+单 sheet `核对报告`：R1 标题 / R2 运行情况 / R3 说明 / R4 表头 / R5 起问题行，冻结表头、深蓝底白字、全表黑字。
+
+列：`订单号 / 问题环节 / 问题 / 应为 / 实为 / 问题文件名`
+
+问题环节只用五个业务名称：`直径归类 / 光度正负 / 二维表填位 / 数量金额 / 需确认`。
+
+问题文案直观化：**值不同写「直径 75→70」**（前者应为、后者实为），**缺失写「MR-8缺失」「UV++缺失」**，**光度写「符号翻转：-2.00→+2.00」**；不用「PI=xx/二维表=未写」这类内部字段名。缺资料/待确认类用短句+动作。
 
 ---
 
 ## 核对逻辑
 
-| 环节 | 老路线（`audit.ps1`） | 标准表路线（`standard-audit.ps1`） |
+| 环节 | legacy（`audit.ps1`） | Python 线（2.5.0） |
 |---|---|---|
-| 品名 | 分级匹配：精确 → 归一化 → 别名 → 去光度段 → 签名 → 相似度；四方位置证据 | 标准表行 ↔ PI 行名称匹配 |
-| 数量 | 二维表合计 vs 来源 PO；二维表内部小计 vs 明细；双光矩阵逐格比对；镜像侧别校验 | 标准表产品汇总 vs PI 数量 |
-| 价格 | `Σ行金额 + Σ调整 ≈ 票面总额`（容差 0.02）；折扣/运费/税为调整行，不参与单行数量×单价自检 | PI 内部算术勾稽 |
+| 品名 | 分级匹配：精确 → 归一化 → 别名 → 去光度段 → 签名 → 相似度 | 角色识别 + 二维表优先 + 五步技术 token 判定 + 同 sheet 品名自洽 |
+| 数量 | 二维表合计 vs PO；内部小计 vs 明细；双光矩阵逐格；镜像侧别校验 | 分层对齐多对多 + R5 合计 vs PI 总量 + 五步数量金额 |
+| 价格 | `Σ行金额 + Σ调整 ≈ 票面总额`（容差 0.02） | 逐行小计 + 票面合计勾稽（容差 0.02） |
+| 光度 | 极性镜像侧别校验、`-StrictPowerLayout` | 客户 PO SPH/CYL 矩阵 vs 二维表矩阵，符号翻转实时检出 |
 
-**镜像侧别校验（1.1 新增）**：从 PO 的 SPH/CYL 标记推极性（全负=负片 / 全正=正片）；负片数量必须填镜像矩阵左臂、正片填右臂，填反了报独立 issue 并给出纠正目标（如 `K23:K29 → I23:I29`）。
+**判定开关**：`-StrictPowerLayout`、`-Profile`、`-Mapping`/`-U8Mapping` + `-CustomerCode` 纳入 RunId；运维开关 `-AcceptBaseline`/`-SkipMergeQty` 不进。每次核对现场重跑并报 RunId。
 
-**判定开关**：`-StrictPowerLayout`（严格光度表头审计）、`-Profile`、`-Mapping` / `-U8Mapping` + `-CustomerCode` 等均纳入 RunId 指纹；运维开关 `-AcceptBaseline` / `-SkipMergeQty` 不进。每次核对必须现场重跑并报 RunId。
+---
+
+## 历代版本迭代
+
+版本规则：`主版本.次版本.修订号`。小修小补递增修订号，结构性重构递增次版本。1.0 前为混用状态（日期版 / v5–v8 / v30–v31），保留作沿革记录。
+
+| 版本 | 日期 | 核心改动 |
+|---|---|---|
+| v5–v8 / 日期版 | 2026-11-19 ~ 11-25 | 早期迭代；v8 为 HKO 零差异基线（4 页报告、分级品名匹配、双光矩阵逐格） |
+| v30 / `2026-11-30.1` | 2026-11-30 | 只加标准表入口，主流程字节同 v8；两个 bug 未修，未采纳 |
+| v31 / `2026-11-30.2` | 2026-11-30 | 修折扣行误报、光度错位检测、标准表 RunId 碰撞 |
+| **1.0** | 2026-12-02 | 统一三段式版本号；`-StrictPowerLayout` 纳入 RunId；公共对照表去重 |
+| **1.1** | 2026-12-03 | PO 极性镜像侧别校验；报告 4 页→1 页；行高自适应/换行；一键入口 |
+| **2.0** | 2026-12-03 | Python 核对层 + 泛化适配（零 pip、依赖随包）；文件角色识别；品名四级兜底 |
+| **2.1** | 2026-12-03 | 报告简化为 5 列；原始客户 PO 优先；PL 不再顶替 PI |
+| **2.2 / 2.2.1** | 2026-12-03 | 文档处理层（OCR 规整、`--preprocess`）；二维表优先逐行配对 |
+| **2.3** | 2026-12-04 | 二维表优先重构：客户 PO 为准、分层对齐多对多、备注/图片线索 |
+| **2.4** | 2026-12-04 | 三段链式核对（A 客户PO→二维表 / B 二维表→PI / C PO→PI 传递）；PowerShell 冻结为 legacy |
+| **2.4.1 / 2.4.1b** | 2026-12-04 | LA-722 矩阵数量差异作人工复核提示；交付包拆分（核心 zip + OCR 独立包） |
+| **2.4.2** | 2026-12-04 | HTML 网页另存 PO（伪装 .xls/.htm）解析，零新依赖 |
+| **2.4.3** | 2026-12-15 | 修 plus/minus 被误判为 PL 装箱单；CONANT 订单名兜底识别为原始 PO |
+| **2.4.4** | 2026-12-15 | 五步业务员核对顺序从报告分组升级为判定逻辑；修品名去 MR74/uv++、直径/光度改动漏检 |
+| **2.4.5** | 2026-12-15 | 报告文本规范化：环节列只用五步名称；「需人工复核」只进运行情况行；报错统一模板 |
+| **2.4.6** | 2026-12-15 | 第五步对外改叫「需确认」；缺资料类改「短句+动作」；R2 统计口径调整 |
+| **2.4.7** | 2026-12-15 | 列顺序改为先「应为」后「实为」；硬措辞正式化；技术位缺失写「空」；精简同 sheet 冗余说明 |
+| **2.4.8** | 2026-12-15 | 修泛化报告把客户要求/图片备注误报成「文件变动」 |
+| **2.4.9** | 2026-12-15 | 修矩阵型 PO 品名改动漏检：PO 缺席降级两方软判定 + 同 sheet 品名自洽检查 |
+| **2.5.0** | 2026-12-15 | **光度矩阵实时核对**（客户 PO SPH/CYL ×100 矩阵 vs 二维表，检出符号翻转）；**统一 router 自动选路**、两路统一 6 列核对报告；**问题文案直观化**（75→70 / 缺失 / 符号翻转）；28/32 硬门槛零漂移 |
 
 ---
 
-## 输出
+## 验收基线
 
-- **Excel 报告**：`核对报告.xlsx` — 1 页，运行情况 + 问题清单；问题按业务员核对流程分组（①直径归类 → ②光度正负 → ③二维表填位 → ④数量金额 → ⑤需补充再跑），每条给出「应为 / 实际 / 位置」。
-- **JSON**：逐单完整判定字段与证据。
-- **摘要**：`audit_summary.md` — 三段式（结论 / 每单一行需处理 / 请你反馈）。
+- **HKO 28 单**：legacy Issues=1，RunId `8b6e746b07cc`。
+- **HKO 32 单**：legacy Issues=12，RunId `c63698062ee8`。
+- **泛化 25 单**：B 段（二维表→PI）全部 OK；1 单金额不一致、若干需人工看备注。
+- **篡改回归**：品名去 MR-8、直径 75→70、去 UV++、光度列头 -2.00→+2.00 四类改动全部检出，原始数据未改动（只改副本）。
 
----
+> RunId 是输入文件 + 映射 + 脚本 + 判定开关的指纹，与版本号是两个概念；判定口径不变时改文案不重算 RunId。
 
 ## 纪律
 
 1. 每次必须现场重跑，禁止复用旧 JSON / 报告。
 2. 回答必须报本次 RunId。
 3. 基准文件 `audit_baseline.json` / `mapping.baseline.sha256` 默认绝不自动更新，只有显式 `-AcceptBaseline` / `-AcceptMappingBaseline` 且经业务确认才重建。
-4. 不改业务原始文件。
+4. 不改业务原始文件；对外只交付核对报告（1 页），不交付中间表/标准表；问题行不用红字。
 5. 缺文件要报；但「本来就没有 PI」（manifest 未写）不算缺件，价格记「未核对（本单无 PI）」。
 6. 待甄别项不计入异常，只列入需人工复核。
+7. OCR 是可选预处理，仅脏件需要；对 `.xls` 光度矩阵无效。
 
----
+## 已知边界
 
-## 关键设计
-
-- **运行指纹（RunId）**：输入文件 SHA256 + 对照表 hash + 脚本版本 + **脚本自身 SHA256** + 判定开关；改脚本或改口径必变。
-- **双基准**：`audit_baseline.json`（逐文件 hash）+ `mapping.baseline.sha256`（对照表 hash）；默认只记录不更新，须显式 `-AcceptBaseline` / `-AcceptMappingBaseline`。
-- **品名映射源**：专属对照表优先，U8 客户存货分类总表按客户编码过滤兜底；无可用源记「未核对」而非臆造。
-- **待甄别**：近似映射、弱证据单列一节，不计入异常。
+`parse_matrix_po` 不覆盖珠海茂信 Purchase Order 矩阵模板（sheet「PO」）；2.5.0 已能解析其光度矩阵用于核对，但该模板的数量自动展平仍待后续版本。

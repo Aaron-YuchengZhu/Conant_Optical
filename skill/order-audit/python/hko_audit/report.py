@@ -106,3 +106,91 @@ def write_merge_style(results, out_dir, manifest=None, filename='核对中间表
 
     wb.save(path)
     return path
+
+
+def _split_problem(detail):
+    """从直观文案拆出（问题, 应为, 实为），供核对报告 6 列使用。"""
+    import re
+    d = (detail or '').strip()
+    should = actual = '—'
+    # 缺失：「MR-8缺失」→ 应为 MR-8、实为 空
+    m = re.match(r'^(.+?)缺失$', d)
+    if m:
+        should, actual = m.group(1).strip(), '空'
+    else:
+        # 变动：「直径 75→70」「光度SPH符号翻转：-2.00→+2.00」
+        # 文案统一语义：X 是正确值（客户PO/PI，应为），Y 是二维表写成的值（实为）。
+        m = re.search(r'([^\s：]+)\s*→\s*([^\s：]+)', d)
+        if m:
+            should, actual = m.group(1).strip(), m.group(2).strip()
+    return d, should, actual
+
+
+def write_audit_report(results, out_dir, manifest=None, filename='核对报告.xlsx'):
+    """生成 1 页核对报告（与 legacy build-report.ps1 同格式）。
+
+    列＝订单号/问题环节/问题/应为/实为/问题文件名；R1 标题、R2 运行情况、
+    R3 说明、R4 表头、冻结 A5、深蓝表头白字、全表黑字。
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, filename)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = '核对报告'
+
+    def src_names(res):
+        names = []
+        for n in (res.get('notes') or []):
+            if '来源:' in n:
+                names.append(n.split('来源:', 1)[1].strip())
+        return '\n'.join(dict.fromkeys(names)) if names else '—'
+
+    # 汇总问题行
+    rows = []
+    n_problem = 0
+    n_confirm = 0
+    for res in results:
+        res = res if isinstance(res, dict) else res.__dict__
+        order = res.get('order', '')
+        status = res.get('status', '') or ''
+        steps = res.get('steps') or {}
+        for stage, sv in steps.items():
+            if not isinstance(sv, dict) or sv.get('status') in (None, '', '通过'):
+                continue
+            detail = sv.get('detail') or ''
+            if not detail:
+                continue
+            prob, should, actual = _split_problem(detail)
+            level = sv.get('status')
+            if '不一致' in str(level) and '需人工' not in str(level):
+                n_problem += 1
+            else:
+                n_confirm += 1
+            rows.append((order, stage, prob, should, actual, src_names(res)))
+
+    total = len(results)
+    ws['A1'] = '订单三方核对报告'
+    ws.merge_cells('A1:F1')
+    ws['A2'] = '运行情况：共 %d 单　|　有问题 %d 单　|　需确认 %d 单' % (total, n_problem, n_confirm)
+    ws.merge_cells('A2:F2')
+    ws['A3'] = '说明：确定错误计入「有问题」；模糊映射/规则不一定对错/缺单据计入「需确认」，具体原因见问题清单。'
+    ws.merge_cells('A3:F3')
+    headers = ['订单号', '问题环节', '问题', '应为', '实为', '问题文件名']
+    for c, h in enumerate(headers, 1):
+        cell = ws.cell(4, c, h)
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = PatternFill('solid', fgColor='1F4E79')
+        cell.alignment = Alignment(wrap_text=True, vertical='center')
+    for r, row in enumerate(rows, 5):
+        for c, v in enumerate(row, 1):
+            cell = ws.cell(r, c, v)
+            cell.alignment = Alignment(wrap_text=True, vertical='center')
+            cell.font = Font(color='000000')
+    ws.freeze_panes = 'A5'
+    for col, w in zip('ABCDEF', [20, 14, 48, 16, 16, 36]):
+        ws.column_dimensions[col].width = w
+    wb.save(path)
+    return path

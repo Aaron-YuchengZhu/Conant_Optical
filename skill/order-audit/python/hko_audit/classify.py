@@ -4,6 +4,7 @@
 角色：PO_C / PO_RAW / PI / PL / MERGE / MAPPING / DROP
 """
 import os
+import re
 from .excel import read_sheets, cell_text
 
 
@@ -132,7 +133,14 @@ def classify_file(path):
         return 'PI', 0.80, '文件名含 PI/Invoice'
     if 'po' in low or 'order' in low or 'pedido' in low:
         return 'PO_RAW', 0.70, '文件名含 PO/Order/Pedido'
-    if 'pl' in low or 'packing' in low:
+    # CONANT 客户订单命名惯例：`<客户>-<产品线>-<单号> ... CONANT plus/minus.xls`，
+    # 正负片后缀不含 PO/Order 关键词且内容签名不命中矩阵，兜底按原始 PO 识别，
+    # 避免被后续 PL 规则（plus 含 pl）或 DROP 吞掉。矩阵能否展平由 parse_matrix_po 决定。
+    if 'conant' in low and ext in ('.xls', '.xlsx', '.xlsm'):
+        return 'PO_RAW', 0.68, '文件名含 CONANT 客户代号（原始订单）'
+    # PL 词边界匹配：避免 "plus"/"minus"（CONANT 镜片正负片后缀）里的 pl 误判为装箱单。
+    # 独立 PL / PL-xxx / 中文+PL / PL+空格 才命中，pl 后紧跟字母（plus/plate 等）不算。
+    if re.search(r'(?<![a-z])pl(?![a-z])', low) or 'packing' in low:
         return 'PL', 0.60, '文件名含 PL/Packing'
 
     return 'DROP', 0.50, '未命中任何签名'

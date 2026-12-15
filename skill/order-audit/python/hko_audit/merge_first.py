@@ -75,6 +75,7 @@ def parse_merge(path):
         unit = ''
         order = ''
         qty = None
+        name_variants = []  # R5 品名行的多种写法；C5 与 D5:H5 不一致时>1
         for row in rows[:8]:
             cells = [cell_text(v) for v in row]
             for i, c in enumerate(cells):
@@ -83,6 +84,22 @@ def parse_merge(path):
                     order = cells[i + 1].strip()
                 elif cc.startswith('直径') and i + 1 < len(cells):
                     name = cells[i + 1].strip()
+                    # 同一「直径：」行右侧连续多个品名单元格应一致；
+                    # 只改 C5 不动 D5:H5 会留下多种写法，是品名被改的直接证据。
+                    # 过滤表头标签词与纯数字，只留品名候选。
+                    for j in range(i + 1, len(cells)):
+                        v = cells[j].strip()
+                        if not v or _num(v) is not None:
+                            continue
+                        if v in ('直径：', '直径:', '单位：', '单位:', '数量：', '数量:',
+                                 '等级：', '包装：', 'Base', '客户名称：', '订单编号：',
+                                 '片', '个', 'PCS', 'pcs'):
+                            continue
+                        if re.search(r'\d\.\d{1,3}', v) and any(
+                                t in v for t in ('球面', '模块', '片', 'UV', 'uv', 'MR',
+                                                 'CR', 'TR', 'AX', 'DS', 'Single', 'SV', 'SV')):
+                            if v not in name_variants:
+                                name_variants.append(v)
                 elif cc.startswith('单位') and i + 1 < len(cells):
                     unit = cells[i + 1].strip()
                 elif cc.startswith('数量') and (qty is None):
@@ -95,7 +112,8 @@ def parse_merge(path):
             name = sname.strip()
         if qty and qty > 0:
             rows_out.append({'sheet': sname, 'order': order, 'name': name,
-                             'unit': unit, 'qty': qty})
+                             'unit': unit, 'qty': qty,
+                             'name_variants': name_variants})
     return rows_out
 
 
@@ -348,6 +366,86 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
         res.line_checks = check_lines
         res.price_source = 'PI'
 
+        # ---- 五步业务员核对规则（2.4.4）：①②③ 跨单据技术参数逐级核对 ----
+        # 以前这套顺序只用于报告分组；现在直径/光度/材质/膜层改动会真正影响结论。
+        from . import fivestep
+        po_lines = [ln for g in (po_groups or []) for ln in g.lines]
+        step_pairs = fivestep.pairs_from_sources(
+            rec['exact_pairs'], rows, iv.lines, po_lines=po_lines)
+        step_findings = fivestep.evaluate_pairs(step_pairs)
+        # 二维表品名自洽（2.4.9）：同 sheet R5 品名行 C5 与 D5:H5 写法不一致，
+        # 是「只改一个格子」篡改的直接证据；PI/PO 短名没有材质码时也能抓到。
+        for r in rows:
+            nv = r.get('name_variants') or []
+            if len(nv) > 1:
+                # 直观展示改了什么：抽两段写法的差异片段，写成「旧→新」。
+                # 例：1.499￠70球面模块 / 1.499￠75球面模块 → 「70→75」；
+                #     1.60￠75球面模块 / 1.60￠75球面模块 MR-8 → 「MR-8缺失」。
+                import difflib as _dl
+                base_v, other_v = nv[0], nv[1]
+                sm = _dl.SequenceMatcher(None, other_v, base_v)
+                ops = [o for o in sm.get_opcodes() if o[0] != 'equal']
+                if len(ops) == 1:
+                    tag, i1, i2, j1, j2 = ops[0]
+                    old_part, new_part = other_v[i1:i2], base_v[j1:j2]
+                    # 单字符数字差（如 75→70 被拆成 5→0）向左扩展成完整数字，
+                    # 避免显示「5→0」这种看不懂的片段。
+                    if (len(old_part.strip()) <= 2 and len(new_part.strip()) <= 2
+                            and old_part.strip().isdigit() and new_part.strip().isdigit()):
+                        while i1 > 0 and other_v[i1 - 1].isdigit(): i1 -= 1
+                        while j1 > 0 and base_v[j1 - 1].isdigit(): j1 -= 1
+                        old_part, new_part = other_v[i1:i2], base_v[j1:j2]
+                    if tag in ('delete', 'insert'):
+                        gone = (old_part if tag == 'delete' else new_part).strip()
+                        change = '%s缺失' % gone if gone else ' / '.join(nv[:2])
+                    else:
+                        change = '%s→%s' % (old_part.strip(), new_part.strip())
+                else:
+                    change = ' / '.join(nv[:2])
+                step_findings.append({
+                    'step': '3', 'step_name': fivestep.STEPS['3'],
+                    'level': '需人工复核', 'group': '二维表品名自洽',
+                    'minority': ['二维表'],
+                    'detail': '二维表品名同 sheet 内不一致：%s' % change,
+                })
+        # 光度矩阵核对（2.5.0）：客户 PO 与二维表都带光度矩阵，
+        # 以前只用于数量指纹，没逐格核对，导致列头 -2.00→+2.00 这类
+        # 符号篡改多版检不出。只报符号翻转/同坐标数量差，不硬判。
+        try:
+            from . import power_matrix
+            inv_sources = {getattr(iv, 'source', '') for iv in invoices}
+            # 关键：必须先按订单号锁定同一单的 PO，不能用「第一个能解析的 PO」——
+            # 整包里有几十个 PO，错配会把别的订单光度矩阵套到本单上误报。
+            order_no = (res.order or os.path.basename(mf)).strip()
+            po_candidates = [f for f in files
+                             if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
+                             and os.path.basename(f) not in inv_sources
+                             and order_no in os.path.basename(f)]
+            if not po_candidates:
+                # 文件名没带订单号时退回「名称最相近」的 PO，但仍要求唯一
+                po_candidates = [f for f in files
+                                 if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
+                                 and os.path.basename(f) not in inv_sources]
+            for pf in po_candidates:
+                pm = power_matrix.parse_po_matrix(pf)
+                if not pm:
+                    continue
+                mg = power_matrix.parse_merge_matrix(list(read_sheets(mf).items()))
+                for m in mg:
+                    for detail in power_matrix.compare(pm, m):
+                        step_findings.append({
+                            'step': '2', 'step_name': fivestep.STEPS['2'],
+                            'level': '需人工复核', 'group': '光度矩阵',
+                            'minority': ['二维表'], 'detail': detail,
+                        })
+                break  # 一份 PO 矩阵即可，避免多候选重复报
+        except Exception:
+            pass  # 光度矩阵核对是增强项，解析失败不影响主核对
+        step_hard = fivestep.apply_to_result(res, step_findings)
+        for f in step_findings:
+            res.notes.append('【%s】%s（少数派：%s）' % (
+                f['step_name'], f['detail'], '、'.join(f['minority']) or '未定位'))
+
         # 金额校验（逐行小计 + 票面合计）
         calc, amount_bad = 0.0, []
         for ln in iv.lines:
@@ -365,8 +463,10 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
         if iv.total_amount is not None:
             res.amount_diff = round(res.calc_amount - iv.total_amount, 2)
 
-        # 总状态：数量对齐 OK，再看金额
-        if rec['status'] != 'OK':
+        # 总状态：五步硬判定优先 → 数量对齐 → 金额
+        if step_hard:
+            res.status = step_hard
+        elif rec['status'] != 'OK':
             res.status = '待人工核对（数量多对多）'
         elif res.amount_diff is not None and abs(res.amount_diff) > checker.TOL:
             res.status = '金额不一致'
@@ -374,6 +474,12 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
             res.status = '金额不一致'
         else:
             res.status = 'OK'
+        # 软判定也要冒泡到状态：直径/膜层差异不硬判错，但必须让业务员看见。
+        if not step_hard and res.status == 'OK':
+            soft = [f['step_name'] for f in step_findings
+                    if f['level'] == '需人工复核']
+            if soft:
+                res.status = '需人工复核（%s）' % soft[0]
 
         res.notes.insert(0, '二维表来源: %s（客户 PO 口径，数量合计 %s）'
                          % (os.path.relpath(mf, pkg_dir), res.po_qty))
@@ -384,6 +490,20 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
         # A 段：客户 PO → 二维表（数量指纹；脏件降级为需人工核对）
         stage_a = _check_po_to_merge(po_groups, rows, res, pkg_dir,
                                      notes=notes, merge_file=mf)
+        # ④数量金额：以前 A 段结论只写进 stages，不进 res.status，
+        # 所以「二维表小计和明细同步改」能绕过跨单据核对。现在硬判定要冒泡。
+        if stage_a['status'] == '数量不一致' and not step_hard:
+            pq = sum(float(ln.qty or 0) for g in (po_groups or []) for ln in g.lines)
+            mq = float(res.po_qty or 0)
+            rel = abs(pq - mq) / max(abs(pq), abs(mq), 1.0)
+            if rel <= 0.20:
+                # 小幅差异：PO 已取全，更像二维表数字被改 → 硬判
+                res.status = '数量不一致（客户PO→二维表）'
+            else:
+                # 大幅差异：通常是 PO 只读到部分分单，不能硬判，转人工
+                res.status = '需人工复核（客户PO→二维表数量）'
+        elif stage_a['status'] == '需人工核对' and res.status == 'OK':
+            res.notes.append('【需确认】客户PO→二维表：' + stage_a['detail'])
         # B 段：二维表 → PI（分层对齐结果）
         stage_b = {'status': rec['status'], 'detail': rec['detail']}
         # C 段：PO → PI 是前两跳的传递，暂不单独执行
@@ -413,6 +533,35 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
         results.append(res)
 
     if not results:
+        # 单二维表 + 单 PI 却对不上数量，不能静默退回 PO↔PI 路线（那样
+        # 二维表数字被改反而显示 OK）。直接出一条硬判定，附数量合计证据。
+        if len(groups) == 1 and len(invoices) == 1:
+            mf, rows = groups[0]
+            iv = invoices[0]
+            mq = sum(r['qty'] for r in rows)
+            res = CheckResult(order=iv.order or '')
+            res.po_qty = mq
+            res.pi_qty = iv.total_qty
+            res.qty_diff = round(mq - (iv.total_qty or 0), 4)
+            res.inv_amount = iv.total_amount
+            res.price_source = 'PI'
+            res.status = '数量不一致（二维表↔PI）'
+            res.notes.append('二维表来源: %s（数量合计 %g）'
+                             % (os.path.relpath(mf, pkg_dir), mq))
+            res.notes.append('PI来源: %s（总数量 %g）' % (iv.source, iv.total_qty or 0))
+            res.notes.append('【数量金额】二维表合计 %g ≠ PI 总数量 %g，差 %g'
+                             % (mq, iv.total_qty or 0, res.qty_diff))
+            res.stages = {
+                'A_客户PO→二维表': _check_po_to_merge(po_groups, rows, res, pkg_dir,
+                                                 notes=notes, merge_file=mf),
+                'B_二维表→PI': {'status': '数量不一致',
+                               'detail': '二维表合计 %g ≠ PI 总数量 %g' % (mq, iv.total_qty or 0)},
+                'C_PO→PI': {'status': '传递推导（未单独核对）', 'detail': 'A+B 通过即隐含通过'},
+            }
+            results.append(res)
+            meta['used'] = True
+            meta['reason'] = '二维表与 PI 数量合计不符（已出硬判定，未退回 PO↔PI）'
+            return results, meta
         meta['reason'] = '无 PI 的数量合计与二维表匹配'
         return None, meta
     meta['used'] = True

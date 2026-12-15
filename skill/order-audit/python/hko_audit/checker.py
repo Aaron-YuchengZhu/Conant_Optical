@@ -130,6 +130,20 @@ def check_group(group, inv, mapping=None, merge_info=None):
     res.line_checks = line_checks
     res.notes = notes
 
+    # 五步业务员核对规则（2.4.4）：只有 PO 与 PI 两方时，技术参数差异先记
+    # 「需人工复核」，不直接判错——缺二维表做第三方投票，硬判容易误伤。
+    from . import fivestep
+    step_pairs = [{'客户PO': lc['po_name'], 'PI': lc['pi_name']}
+                  for lc in line_checks if lc.get('po_name') and lc.get('pi_name')]
+    step_findings = fivestep.evaluate_pairs(step_pairs)
+    for f in step_findings:
+        if f['level'] == '不一致':
+            f['level'] = '需人工复核'
+    fivestep.apply_to_result(res, step_findings)
+    for f in step_findings:
+        notes.append('【%s】%s（少数派：%s）' % (
+            f['step_name'], f['detail'], '、'.join(f['minority']) or '未定位'))
+
     # 总状态
     if any(c['status'] == '品名未匹配' for c in line_checks):
         res.status = '品名不一致'

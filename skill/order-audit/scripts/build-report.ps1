@@ -1,5 +1,5 @@
 # 把 audit.ps1 产出的 r.json 渲染成 1 页核对报告（不依赖 Excel COM）
-# 页面：核对报告。开头运行情况（跑了多少单/有问题多少单/信息需复核多少单），下面问题清单。
+# 页面：核对报告。开头运行情况（跑了多少单/有问题多少单/需确认多少单），下面问题清单。
 # 问题按业务员核对流程：先直径归类 → 再看光度正负 → 再二维表填位 → 数量金额。
 param(
     [Parameter(Mandatory = $true)][string]$Data,
@@ -23,34 +23,78 @@ function ColLetter([int]$n) {
 }
 function F2($v) { if ($null -eq $v -or "$v" -eq '') { return '—' }; return ([math]::Round([double]$v, 2)).ToString('0.00') }
 
-# 旧编号 → A环节 / B环节 + 问题名（不暴露代码、不编号）
-$stageMap = @{
-  '① 直径归类' = 'A环节 直径归类'; '② 光度正负' = 'A环节 光度正负'
-  '③ 二维表填位' = 'A环节 二维表填位'; '④ 数量金额' = 'B环节 数量金额'
-  '⑤ 需补充再跑' = 'B环节 需补充再跑'; '⑥ 品名' = 'B环节 品名'
-  '⑦ 其他' = 'B环节 其他'
-}
-function StageLabel($s) {
-  if (-not $s) { return $s }
-  if ($stageMap.ContainsKey($s)) { return $stageMap[$s] }
-  return $s
-}
+# 对外只用业务员核对顺序的五个名称，不带 A/B、不带编号。
+$FLOW_DIAMETER = '直径归类'
+$FLOW_POWER    = '光度正负'
+$FLOW_PLACE    = '二维表填位'
+$FLOW_QTY      = '数量金额'
+$FLOW_CONFIRM  = '需确认'
+$allowedFlows  = @($FLOW_DIAMETER, $FLOW_POWER, $FLOW_PLACE, $FLOW_QTY, $FLOW_CONFIRM)
 
 # ---- 把 issue 归到业务员核对流程的某一环节 ----
 function FlowOf($x) {
     $t = "$($x.Type)"; $det = "$($x.Detail)"; $sum = "$($x.Summary)"
-    if ($t -eq '光度镜像区放反' -or $t -eq '光度列符号异常' -or $t -eq '小计与明细光度错位') { return '② 光度正负' }
-    if ($t -eq '二维表品名' -or $t -eq '品名复核' -or $t -eq '品名') {
-        if ($det -match '直径' -or $sum -match '直径') { return '① 直径归类' }
-        return '⑥ 品名'
+    if ($t -eq '光度镜像区放反' -or $t -eq '光度列符号异常' -or $t -eq '小计与明细光度错位') { return $FLOW_POWER }
+    if ($t -eq '二维表品名') {
+        if ($det -match '直径\s*「[^」]*」\s*→' -or $sum -match '直径') { return $FLOW_DIAMETER }
+        if ($det -match '光度\s*「[^」]*」\s*→') { return $FLOW_POWER }
+        return $FLOW_PLACE
     }
     if ($t -eq '数量') {
-        if ($det -match '小计与明细不等|双光矩阵|小计') { return '③ 二维表填位' }
-        return '④ 数量金额'
+        if ($det -match '小计与明细不等|双光矩阵|小计') { return $FLOW_PLACE }
+        return $FLOW_QTY
     }
-    if ($t -eq '价格') { return '④ 数量金额' }
-    if ($t -eq '文件缺失' -or $t -eq '品名未核对') { return '⑤ 需补充再跑' }
-    return '⑦ 其他'
+    if ($t -eq '价格') { return $FLOW_QTY }
+    if ($t -eq '文件缺失' -or $t -eq '品名未核对') { return $FLOW_CONFIRM }
+    if ($t -eq '品名复核') {
+        if ($det -match '对照表映射缺|缺材质码|漏了材质码|未收录|不在对照表') { return $FLOW_CONFIRM }
+        return $FLOW_PLACE
+    }
+    if ($t -eq '品名') {
+        if ($det -match '近似匹配|未收录|不在对照表|待人工') { return $FLOW_CONFIRM }
+        return $FLOW_PLACE
+    }
+    # 文件变动、基准表被改动、单据重复等都属待确认证据，不单列状态环节。
+    return $FLOW_CONFIRM
+}
+
+# ---- 硬错误文本：对象+字段实为「X」，应为「Y」 ----
+function Compact([string]$s) {
+    if ($null -eq $s) { return '' }
+    (("$s").Trim() -replace '\s+', ' ')
+}
+function Val([string]$s) {
+    $v = Compact $s
+    if (-not $v -or $v -eq '—') { return '—' }
+    $v = $v -replace '^「', '' -replace '」$', ''
+    if ($v -eq '未写') { return '空' }
+    return $v
+}
+function MakeMsg([string]$obj, [string]$field, $actual, $expected, [string]$reason) {
+    $a = Val $actual
+    $e = Val $expected
+    $head = (Compact $obj) + (Compact $field)
+    if (-not $head) { $head = '核对结果' }
+    $text = "${head}实为「$a」，应为「$e」"
+    $r = Compact $reason
+    if ($r) { $text += "（原因：$r）" }
+    return @{ Text = $text; Orig = $a; Two = $e; Soft = $false }
+}
+# 软问题（缺资料/待确认）用短句+动作，不套「实为X，应为Y」。
+function MakeSoft([string]$text, [string]$action, $actual = '—', $expected = '—') {
+    $body = Compact $text
+    $do = Compact $action
+    if ($do) { $body += '；' + $do }
+    return @{ Text = $body; Orig = (Val $actual); Two = (Val $expected); Soft = $true }
+}
+function AppendMsg($list, $msg) {
+    if ($msg -and $msg.Text) { return @($list) + $msg }
+    return $list
+}
+function MsgValues($msgs, [string]$key) {
+    $vals = @($msgs | ForEach-Object { $_.$key } | Where-Object { $_ -and $_ -ne '—' } | Select-Object -Unique)
+    if (-not $vals.Count) { return '—' }
+    return ($vals -join '；')
 }
 
 # ---- 从 issue 原文抽出「应为 / 实际」两个数 ----
@@ -59,62 +103,124 @@ function Pick($text, $label) {
     return ''
 }
 
-# 业务口径五列：订单编号 / 检测环节 / 问题描述（说人话）/ 原单表述 / 二维表表述（或应表述为）
+function Brief([string]$s) {
+    $v = Compact $s
+    if ($v.Length -gt 160) { return $v.Substring(0, 157) + '…' }
+    return $v
+}
+
+# 业务口径：订单编号 / 问题环节 / 问题 / 应为 / 实为 / 问题文件名
 function Describe($x) {
     $det = "$($x.Detail)"; $sum = "$($x.Summary)"; $t = "$($x.Type)"
     $poName  = Pick $det 'PO 原件'
     $mapName = Pick $det '对照表映射'
     $invName = Pick $det '发票'
     $twoName = Pick $det '二维表'
-    $human = ''; $orig = ''; $two = ''
+    $msgs = @()
 
     if ($t -eq '二维表品名') {
-        $field = ''; $was = ''; $now = ''
-        if ($det -match '(直径|膜层|折射率)「([^」]*)」→「([^」]*)」') {
-            $field = $Matches[1]; $was = $Matches[2]; $now = $Matches[3]
+        foreach ($m in [regex]::Matches($det, '(直径|膜层|折射率|材质|基弯|光度)\s*「([^」]*)」\s*→\s*「([^」]*)」')) {
+            $msgs = AppendMsg $msgs (MakeMsg '二维表品名' $m.Groups[1].Value $m.Groups[3].Value $m.Groups[2].Value '')
         }
-        if ($field) { $human = "二维表把品名的${field}写成了「$now」，原来应是「$was」，两边对不上" }
-        else { $human = '二维表品名和原始品名对不上' }
-        $orig = if ($mapName) { $mapName } elseif ($poName) { $poName } else { '—' }
-        if ($twoName) {
-            $two = if ($field -and $mapName) { "现写「${twoName}」，应表述为「${mapName}」" } else { $twoName }
-        } elseif ($mapName) { $two = "应表述为「$mapName」" } else { $two = '—' }
+        if (-not $msgs.Count) {
+            $expected = if ($mapName) { $mapName } elseif ($poName) { $poName } else { '—' }
+            $msgs = AppendMsg $msgs (MakeSoft '二维表品名与对照表/客户PO不一致' '请核对后重跑' $twoName $expected)
+        }
     }
-    elseif ($t -eq '品名复核' -or $t -eq '品名') {
-        if ($t -eq '品名') { $human = '发票品名跟对照表只是近似，需人工确认是不是同一个产品' }
-        else { $human = $sum }
-        $orig = if ($poName) { $poName } elseif ($mapName) { $mapName } elseif ($invName) { $invName } else { '—' }
-        $two = if ($twoName) { $twoName } elseif ($mapName) { "应表述为「$mapName」" } else { '—' }
+    elseif ($t -eq '品名复核') {
+        $mat = ''
+        if ($det -match '材质码\s*([A-Za-z0-9\-]+)') { $mat = $Matches[1] }
+        if ($mat) {
+            $msgs = AppendMsg $msgs (MakeSoft "对照表未写材质码 $mat" '请补录后重跑' '未写' $mat)
+        } elseif ($mapName) {
+            $expected = if ($poName) { $poName } elseif ($twoName) { $twoName } else { '—' }
+            $msgs = AppendMsg $msgs (MakeSoft '对照表品名与客户PO/二维表不一致' '请补录或确认后重跑' $mapName $expected)
+        } else {
+            $msgs = AppendMsg $msgs (MakeSoft '品名四方不一致' '请核对对照表后重跑' (Brief $sum) '—')
+        }
+    }
+    elseif ($t -eq '品名') {
+        if ($det -match '「([^」]+)」\s*（[^）]*Invoice[^）]*）\s*≈\s*对照表.*?第\s*(\d+)\s*行「([^」]+)」') {
+            $msgs = AppendMsg $msgs (MakeSoft 'PI品名与对照表近似' '请确认是否同一产品' $Matches[1] $Matches[3])
+        } elseif ($sum -match '不在对照表') {
+            $expected = if ($poName) { $poName } elseif ($invName) { $invName } else { '—' }
+            $msgs = AppendMsg $msgs (MakeSoft "品名「$expected」未收录" '请补录对照表或确认产品身份' $expected '—')
+        } else {
+            $msgs = AppendMsg $msgs (MakeSoft '发票品名与对照表不一致' '请确认后重跑' (Brief $sum) '—')
+        }
     }
     elseif ($t -eq '数量') {
-        if ($det -match '小计\s*([\d.]+)、明细合计\s*([\d.]+)') {
-            $a = [double]$Matches[1]; $b = [double]$Matches[2]
-            $human = "小计写 $a，明细加起来是 $b，对不上（差 $([math]::Abs($b-$a))）"
-            $orig = "小计 $a"; $two = "明细合计 $b（应表述为 $b）"
-        } elseif ($det -match '数量标签\s*([\d.]+)\s*/\s*明细合计\s*([\d.]+)') {
-            $human = "数量标签写 $($Matches[1])，明细合计只有 $($Matches[2])，对不上"
-            $orig = "数量标签 $($Matches[1])"; $two = "明细合计 $($Matches[2])（应表述为 $($Matches[2])）"
-        } elseif ($det -match 'PO\s*([\d.]+)、二维表\s*([\d.]+)') {
-            $human = "原始 PO 是 $($Matches[1])，二维表写 $($Matches[2])，数量对不上"
-            $orig = "PO $($Matches[1])"; $two = "二维表 $($Matches[2])（应表述为 $($Matches[1])）"
-        } elseif ($det -match '发票总额\s*([\d.]+)\s*≠\s*行合计\s*([\d.]+)') {
-            $human = "发票总额 $($Matches[1]) 跟按行算出来的 $($Matches[2]) 对不上"
-            $orig = "票面 $($Matches[1])"; $two = "行合计 $($Matches[2])（应表述为 $($Matches[2])）"
-        } else { $human = $sum; $orig = '—'; $two = '—' }
+        foreach ($m in [regex]::Matches($det, '小计\s*([\d.]+)、明细合计\s*([\d.]+)')) {
+            $msgs = AppendMsg $msgs (MakeMsg '二维表小计' '' $m.Groups[1].Value $m.Groups[2].Value '明细合计为应填口径')
+        }
+        foreach ($m in [regex]::Matches($det, '数量标签\s*([\d.]+)\s*/\s*明细合计\s*([\d.]+)')) {
+            $msgs = AppendMsg $msgs (MakeMsg '二维表数量标签' '' $m.Groups[1].Value $m.Groups[2].Value '明细合计为应填口径')
+        }
+        foreach ($m in [regex]::Matches($det, 'PO\s*([\d.]+)、二维表\s*([\d.]+)')) {
+            $msgs = AppendMsg $msgs (MakeMsg '二维表数量' '' $m.Groups[2].Value $m.Groups[1].Value '客户PO为数量来源')
+        }
+        foreach ($m in [regex]::Matches($det, '发票总额\s*([\d.]+)\s*≠\s*行合计\s*([\d.]+)')) {
+            $msgs = AppendMsg $msgs (MakeMsg 'PI发票总额' '' $m.Groups[1].Value $m.Groups[2].Value '按行重算为应开口径')
+        }
+        if (-not $msgs.Count) {
+            $msgs = AppendMsg $msgs (MakeSoft '数量差异未能定位' '请按原单核对数量后重跑' (Brief $sum) '—')
+        }
     }
     elseif ($t -eq '价格') {
-        if ($det -match '发票总额\s*([\d.]+)\s*≠\s*行合计\s*([\d.]+)') {
-            $human = "发票金额 $($Matches[1]) 跟按单价数量算出来的 $($Matches[2]) 对不上"
-            $orig = "票面 $($Matches[1])"; $two = "按行重算 $($Matches[2])（应表述为 $($Matches[2])）"
-        } else { $human = $sum; $orig = '—'; $two = '—' }
+        foreach ($m in [regex]::Matches($det, '发票总额\s*([\d.]+)\s*≠\s*行合计\s*([\d.]+)')) {
+            $msgs = AppendMsg $msgs (MakeMsg 'PI发票金额' '' $m.Groups[1].Value $m.Groups[2].Value '数量×单价重算为应开口径')
+        }
+        if (-not $msgs.Count) {
+            $msgs = AppendMsg $msgs (MakeSoft '发票金额差异未能定位' '请按数量×单价核对后重跑' (Brief $sum) '—')
+        }
     }
-    elseif ($t -in @('光度镜像区放反', '光度列符号异常', '小计与明细光度错位')) {
-        $human = $sum
-        $orig = if ($mapName) { $mapName } elseif ($poName) { $poName } else { '—' }
-        $two = if ($twoName) { $twoName } else { '—' }
+    elseif ($t -eq '光度镜像区放反') {
+        foreach ($m in [regex]::Matches($det, '有\s*([\d.]+)\s*片（([^）]+)），应填\s*(\S+)')) {
+            $msgs = AppendMsg $msgs (MakeMsg '二维表光度区' '' "数量$($m.Groups[1].Value)在$($m.Groups[2].Value)" "数量$($m.Groups[1].Value)在$($m.Groups[3].Value)" '')
+        }
+        if (-not $msgs.Count) {
+            $msgs = AppendMsg $msgs (MakeSoft '光度数量落在错误镜像区' '请按客户PO光度符号调回后重跑' (Brief $sum) '—')
+        }
     }
-    else { $human = $sum; $orig = '—'; $two = '—' }
-    return @{ Human = $human; Orig = $orig; Two = $two }
+    elseif ($t -eq '光度列符号异常') {
+        $msgs = AppendMsg $msgs (MakeSoft '光度列符号或顺序与客户PO不一致' '请核对列顺序后重跑' (Brief $det) '—')
+    }
+    elseif ($t -eq '小计与明细光度错位') {
+        $msgs = AppendMsg $msgs (MakeSoft '小计行与明细矩阵光度列未对齐' '请对齐后重跑' (Brief $det) '—')
+    }
+    elseif ($t -eq '文件缺失') {
+        $actual = if ($sum -match '本单未出 PI') { '本单未出 PI' } else { '未提供' }
+        $msgs = AppendMsg $msgs (MakeSoft '缺 PI/CI 发票，数量和金额未核' '请补发票或确认本单不出 PI' $actual '—')
+    }
+    elseif ($t -eq '品名未核对') {
+        $msgs = AppendMsg $msgs (MakeSoft '缺品名对照表，品名未核' '请补对照表后重跑' '无可用对照表' '—')
+    }
+    elseif ($t -in @('备注待确认', '图片备注', '客户要求备注', '降级备注')) {
+        $source = if (Compact $det) { $det } else { $sum }
+        $msgs = AppendMsg $msgs (MakeSoft '客户要求/图片备注需人工查看' '请人工查看备注图片后确认' (Brief $source) '—')
+    }
+    elseif ($t -eq '文件变动') {
+        $msgs = AppendMsg $msgs (MakeSoft '检测到文件变动' '请确认改动是否预期后重跑' (Brief $sum) '—')
+    }
+    elseif ($t -eq '基准表被改动') {
+        $msgs = AppendMsg $msgs (MakeSoft '对照表已改动，本次品名结论可能失效' '请确认后重跑' (Brief $sum) '—')
+    }
+    elseif ($t -eq '单据重复') {
+        $msgs = AppendMsg $msgs (MakeSoft '同一订单有多张发票' '请确认使用哪张后重跑' (Brief $sum) '—')
+    }
+    else {
+        $source = if (Compact $det) { $det } else { $sum }
+        $msgs = AppendMsg $msgs (MakeSoft '发现待确认信息' '请按问题位置核对后重跑' (Brief $source) '—')
+    }
+
+    $seen = @{}
+    $uniq = @()
+    foreach ($m in $msgs) {
+        if (-not $seen.ContainsKey($m.Text)) { $seen[$m.Text] = 1; $uniq += $m }
+    }
+    $human = ($uniq | ForEach-Object { $_.Text }) -join '；'
+    $allSoft = @($uniq | Where-Object { -not $_.Soft }).Count -eq 0
+    return @{ Human = $human; Orig = (MsgValues $uniq 'Orig'); Two = (MsgValues $uniq 'Two'); Soft = $allSoft }
 }
 
 function ShortLoc_LEGACY_UNUSED($x) {
@@ -239,24 +345,31 @@ foreach ($o in $orders) {
 $problemCount = @($problemOrders).Count
 $supplyCount = @($supplyOrders).Count
 $reviewCount = @($reviewOrders).Count + $supplyCount
-$reviewLabel = if ($supplyCount) { "需人工复核 $reviewCount 单（其中需补充再跑 $supplyCount 单）" } else { "需人工复核 $reviewCount 单" }
+$reviewLabel = if ($supplyCount) { "需确认 $reviewCount 单（其中缺资料 $supplyCount 单）" } else { "需确认 $reviewCount 单" }
 
 
 # ================= 单页内容 =================
 # 上半部分只有两行信息（各占一行高），表头移到下方问题清单开头并冻结
 $headRows = @()
 $headRows += ,@{ Cells = @("运行情况：共 $orderCount 单　|　有问题 $problemCount 单　|　$reviewLabel"); Style = 13; FixedH = 22 }
-$headRows += ,@{ Cells = @('说明：需人工复核＝模糊映射/规则不一定对错/缺单据，需人工决断；确定错误计入「有问题」。'); Style = 5; FixedH = 20 }
+$headRows += ,@{ Cells = @('说明：确定错误计入「有问题」；模糊映射/规则不一定对错/缺单据计入「需确认」，具体原因见问题清单。'); Style = 5; FixedH = 20 }
 
 $dataRows = @()
-$flowList = @('① 直径归类','② 光度正负','③ 二维表填位','④ 数量金额','⑤ 需补充再跑','⑥ 品名','⑦ 其他')
 foreach ($o in $orders) {
     $xs = @($issuesByOrder[$o.Order])
     if (-not $xs.Count) { continue }
-    $xs = @($xs | Sort-Object @{ Expression = { $f = FlowOf $_; $idx = [array]::IndexOf($flowList, $f); if ($idx -lt 0) { 99 } else { $idx } } })
+    $xs = @($xs | Sort-Object @{ Expression = { $f = FlowOf $_; $idx = [array]::IndexOf($allowedFlows, $f); if ($idx -lt 0) { 99 } else { $idx } } })
     foreach ($x in $xs) {
+        $stage = FlowOf $x
+        if ($allowedFlows -notcontains $stage) { throw "非法问题环节：$stage" }
         $d = Describe $x
-        $dataRows += ,@{ Cells = @($o.Order, (StageLabel (FlowOf $x)), "$($d.Human)", "$($d.Orig)", "$($d.Two)", (ShortLoc $x)) }
+        if ($d.Human -and -not $d.Soft -and $d.Human -notmatch '实为「[^」]*」，应为「[^」]*」') {
+            throw "确定错误文本不符合统一模板：$($d.Human)"
+        }
+        if ($d.Human -and $d.Soft -and $d.Human -match '实为「[^」]*」，应为「[^」]*」') {
+            throw "待确认问题不应套用硬错误模板：$($d.Human)"
+        }
+        $dataRows += ,@{ Cells = @($o.Order, $stage, "$($d.Human)", "$($d.Two)", "$($d.Orig)", (ShortLoc $x)) }
     }
 }
 if (-not $dataRows.Count) {
@@ -264,7 +377,7 @@ if (-not $dataRows.Count) {
 }
 
 $sheet = @{ Name = '核对报告'; HeadRows = $headRows; Rows = $dataRows
-    Headers = @('订单号', '问题环节', '问题', '原单显示', '应显示', '问题文件名')
+    Headers = @('订单号', '问题环节', '问题', '应为', '实为', '问题文件名')
     Widths = @(22, 18, 40, 42, 42, 30); ColStyles = @(5, 5, 5, 5, 5, 5) }
 
 # ---------------- 写 XLSX ----------------
@@ -366,7 +479,7 @@ $styles = @'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <numFmts count="2"><numFmt numFmtId="164" formatCode="0.00"/><numFmt numFmtId="165" formatCode="#,##0.00"/></numFmts>
-<fonts count="5"><font><sz val="10"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font><font><b/><sz val="16"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><color rgb="FFC00000"/><name val="微软雅黑"/></font></fonts>
+<fonts count="5"><font><sz val="10"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font><font><b/><sz val="16"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><name val="微软雅黑"/></font><font><b/><sz val="10"/><name val="微软雅黑"/></font></fonts>
 <fills count="8"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F4E79"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F2"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFDE9E9"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDDEBF7"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE2EFDA"/><bgColor indexed="64"/></patternFill></fill></fills>
 <borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>

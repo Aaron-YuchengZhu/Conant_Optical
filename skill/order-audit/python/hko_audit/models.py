@@ -81,3 +81,4 @@ class CheckResult:
     notes: list = field(default_factory=list)
     price_source: str = 'PI'  # PI / 无（PL 装箱单忽略）
     stages: dict = field(default_factory=dict)  # 三段核对独立状态: A客户PO→二维表 / B二维表→PI / C(传递,暂不做)
+    steps: dict = field(default_factory=dict)   # 五步业务员核对顺序的逐级判定（2.4.4 起进入判定逻辑）
