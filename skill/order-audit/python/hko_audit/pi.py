@@ -99,7 +99,9 @@ def parse_invoice(path, is_pl_fallback=False):
     acol = cols.get('amount')
 
     # 3) 逐行明细
-    for row in rows[hdr_idx + 1:]:
+    inv.sheet_name = sheet_name
+    inv.desc_col_letter = chr(65 + dcol) if dcol < 26 else ''
+    for r_i, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
         if dcol >= len(row):
             continue
         desc = cell_text(row[dcol]).strip()
@@ -141,7 +143,7 @@ def parse_invoice(path, is_pl_fallback=False):
             qty=qty,
             unit_price=price,
             amount=amount,
-            source='%s!R%d' % (os.path.basename(path), hdr_idx + 2 + len(inv.lines)),
+            source='%s!R%d' % (os.path.basename(path), r_i),
         ))
 
     if inv.total_qty is None:
@@ -158,14 +160,29 @@ def parse_invoice(path, is_pl_fallback=False):
 
 
 def _num(v):
+    """Convert-Num 口径（legacy audit.ps1 L1063）：普通数/千分位/逗号小数。
+
+    注意不能一刀切去逗号：西语小数逗号 '2,50' 是 2.5，去掉逗号会变 250。
+    """
     if v is None:
         return None
     if isinstance(v, (int, float)):
         return float(v)
-    s = str(v).strip().replace(',', '')
-    if not s:
+    t = str(v).strip()
+    if not t:
         return None
-    m = re.match(r'^[-+]?\d+(?:\.\d+)?$', s)
-    if m:
-        return float(s)
+    if re.fullmatch(r'[-+]?\d+(\.\d+)?', t):
+        return float(t)
+    # 西语：千分位点 + 小数逗号，例 1.234,56 → 1234.56
+    if re.fullmatch(r'[-+]?\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?', t):
+        return float(t.replace('.', '').replace(',', '.'))
+    # 国际千分位（无小数），例 1,200 → 1200
+    if re.fullmatch(r'[-+]?\d{1,3}(?:,\d{3})+', t):
+        return float(t.replace(',', ''))
+    # 美式：千分位逗号 + 小数点，例 1,234.56 → 1234.56
+    if re.fullmatch(r'[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?', t):
+        return float(t.replace(',', ''))
+    # 逗号小数（1–2 位），例 2,50 → 2.5
+    if re.fullmatch(r'[-+]?\d+,\d{1,2}', t):
+        return float(t.replace(',', '.'))
     return None

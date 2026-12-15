@@ -24,6 +24,15 @@ def _num(v):
         return None
 
 
+def _order_of(mf, pkg_dir, iv):
+    """订单号：PI 优先；PI 没有时回退二维表所在子文件夹名（legacy 泛化口径）。"""
+    if getattr(iv, 'order', ''):
+        return iv.order
+    rel = os.path.relpath(mf, pkg_dir)
+    parent = os.path.dirname(rel)
+    return os.path.basename(parent) if parent else os.path.basename(os.path.abspath(pkg_dir))
+
+
 def find_merge_files(files):
     """筛出包内的二维表文件。
 
@@ -359,7 +368,7 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
             pair_log.append('%s ↔ PI行%d' % (rows[i]['sheet'], j + 1))
 
         # 构造结果：数量完全来自二维表（客户 PO 口径），品名/单价/金额取 PI 行
-        res = CheckResult(order=iv.order or '')
+        res = CheckResult(order=_order_of(mf, pkg_dir, iv))
         res.po_qty = sum(r['qty'] for r in rows)
         res.pi_qty = iv.total_qty
         res.qty_diff = round(res.po_qty - (iv.total_qty or 0), 4)
@@ -497,12 +506,22 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
                 break  # 一份 PO 矩阵即可，避免多候选重复报
         except Exception:
             pass  # 光度矩阵核对是增强项，解析失败不影响主核对
-        step_hard = fivestep.apply_to_result(res, step_findings)
-        for f in step_findings:
-            if not f.get('minority'):
-                continue  # namecheck findings 无少数派定位，其证据已进 notes
-            res.notes.append('【%s】%s（少数派：%s）' % (
-                f['step_name'], f['detail'], '、'.join(f['minority']) or '未定位'))
+        # ---- 数量五类判定（2.5.3 阶段 2）：二维表内部小计/标签/明细矩阵 + 双光逐格 vs PO ----
+        # 与品名判定正交，namecheck/fivestep 两条路径都要跑；PO 按订单号圈定（同 legacy 每单 e.POFiles）。
+        try:
+            from . import qtycheck
+            _inv_srcs = {getattr(i, 'source', '') for i in invoices}
+            _order_no = (res.order or os.path.basename(mf)).strip()
+            _po_files_q = [f for f in files
+                           if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
+                           and os.path.basename(f) not in _inv_srcs
+                           and _order_no in os.path.basename(f)]
+            qty_findings, qty_notes = qtycheck.check_order_qty(mf, po_files=_po_files_q)
+            step_findings.extend(qty_findings)
+            for _n in qty_notes:
+                res.notes.append('【需确认】' + _n)
+        except Exception as _e:
+            res.notes.append('【数量判定异常】%r' % (_e,))
 
         # 金额校验（逐行小计 + 票面合计）
         calc, amount_bad = 0.0, []
@@ -520,6 +539,35 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
         res.calc_amount = round(calc, 2)
         if iv.total_amount is not None:
             res.amount_diff = round(res.calc_amount - iv.total_amount, 2)
+
+        # ---- 价格勾稽（2.5.3 阶段 2.2）：总额 vs 行合计+调整（legacy 价格 issue）----
+        # 总额容差 0.02（legacy 同口径）；行容差由上面 amount_bad 按 checker.TOL 把关；
+        # 无 PI（total_amount 缺失）是豁免，不报价格问题。
+        _pi_leaf = os.path.basename(getattr(iv, 'source', '') or '')
+        _pi_loc = ' / '.join([x for x in (_pi_leaf, getattr(iv, 'sheet_name', '') or '') if x])
+        if iv.total_amount is not None and res.amount_diff is not None \
+                and abs(res.amount_diff) > 0.02:
+            step_findings.append({
+                'step_name': fivestep.STEPS['4'], 'level': '不一致',
+                'detail': 'PI发票金额实为「%s」，应为「%s」（原因：数量×单价重算为应开口径）'
+                          % ('%.2f' % iv.total_amount, '%.2f' % res.calc_amount),
+                'should': '%.2f' % res.calc_amount,
+                'actual': '%.2f' % iv.total_amount,
+                'locations': [_pi_loc],
+            })
+        elif amount_bad:
+            step_findings.append({
+                'step_name': fivestep.STEPS['4'], 'level': '需人工复核',
+                'detail': '发票金额差异未能定位；请按数量×单价核对后重跑',
+                'should': '—', 'actual': '—', 'locations': [_pi_loc],
+            })
+
+        step_hard = fivestep.apply_to_result(res, step_findings)
+        for f in step_findings:
+            if not f.get('minority'):
+                continue  # namecheck/数量/价格 findings 无少数派定位，证据已进 notes
+            res.notes.append('【%s】%s（少数派：%s）' % (
+                f['step_name'], f['detail'], '、'.join(f['minority']) or '未定位'))
 
         # 总状态：五步硬判定优先 → 数量对齐 → 金额
         if step_hard:
@@ -597,7 +645,7 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
             mf, rows = groups[0]
             iv = invoices[0]
             mq = sum(r['qty'] for r in rows)
-            res = CheckResult(order=iv.order or '')
+            res = CheckResult(order=_order_of(mf, pkg_dir, iv))
             res.po_qty = mq
             res.pi_qty = iv.total_qty
             res.qty_diff = round(mq - (iv.total_qty or 0), 4)

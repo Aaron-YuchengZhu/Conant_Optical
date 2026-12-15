@@ -3,7 +3,9 @@ name: order-audit
 description: Audit optical lens orders from multiple customers via profiles by mapping product names across PO, internal task sheet (merge sheet) and PI/CI invoice, checking same product, quantity match and invoice price correctness. Use for 核价, 品名映射 or PI/PO/二维表 checks. Do not use to create invoices.
 ---
 
-> 版本：2.5.2（全 Python 迁移·阶段 1：品名映射体系进 Python 线——新增 `namecheck.py` 完整移植 legacy 六级匹配内核（精确/归一化/别名/去光度段/签名/相似度）与品名四类判定（品名复核/二维表品名/品名未核对/品名近似），有对照表时取代 fivestep 品名软判定；报告新增 ShortLoc 位置缩写（对照表/PO/PI发票/合并二维表 + sheet 名去「#」+ 超长截断）与 legacy 订单分桶 R2（硬问题行→有问题；软问题/待甄别/近似映射→需确认，缺资料附注）；待甄别只计数不渲染。28 单报告行与 legacy 逐字段一致，32 单 8 条品名 issue 逐单对齐，双门槛零漂移）
+> 版本：2.5.3（全 Python 迁移·阶段 2：数量/价格勾稽进 Python 线——新增 `qtycheck.py` 完整移植 legacy Get-SheetQty 三重校验（SUB 小计行/数量标签/明细矩阵逐列求和，含 5000 单列上限与镜像对配对）+ 双光矩阵 PO 逐格（ADD/Base 编码 202→200）+ Describe 数量文案正则；价格勾稽换 Convert-Num 数字解析（逗号小数 `2,50`）并出「PI发票金额实为X应为Y」硬判定；订单号回退二维表所在子文件夹名。32 单 12 行与 legacy 基线逐字节一致（含 4 条数量 issue），28 单逐字节一致，泛化 LA-722 金额 800/4665.5 复现，双门槛零漂移）
+>
+> 2.5.2（全 Python 迁移·阶段 1：品名映射体系进 Python 线——新增 `namecheck.py` 完整移植 legacy 六级匹配内核（精确/归一化/别名/去光度段/签名/相似度）与品名四类判定（品名复核/二维表品名/品名未核对/品名近似），有对照表时取代 fivestep 品名软判定；报告新增 ShortLoc 位置缩写（对照表/PO/PI发票/合并二维表 + sheet 名去「#」+ 超长截断）与 legacy 订单分桶 R2（硬问题行→有问题；软问题/待甄别/近似映射→需确认，缺资料附注）；待甄别只计数不渲染。28 单报告行与 legacy 逐字段一致，32 单 8 条品名 issue 逐单对齐，双门槛零漂移）
 >
 > 2.5.1（全 Python 迁移·阶段 0：Python 线补齐基线机制四规则——①文件基准比对（首次建基准，删除/SHA256 变化出「文件变动」，新增只记说明；`--baseline`/`--accept-baseline`）②对照表基准（换表跳过，`--accept-mapping-baseline`）③同一订单多张发票（单据重复）④缺 PI 豁免（无 PI 单不报价格错，软文案「缺 PI/CI 发票，数量和金额未核；请补发票或确认本单不出 PI」）。四类软问题挂 steps「需确认」进核对报告，两线同口径。28/32 硬门槛零漂移，光度符号篡改双机制检出（实时矩阵+基线））
 >

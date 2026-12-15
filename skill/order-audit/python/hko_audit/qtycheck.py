@@ -1,0 +1,587 @@
+# -*- coding: utf-8 -*-
+"""数量五类判定（全 Python 迁移·阶段 2.1）。
+
+移植 legacy audit.ps1 的 Get-SheetQty（L439–845）与订单级聚合（L1727–1894、
+2198–2264）：二维表 sheet 内部三重校验（SUB/小计行、数量标签、明细矩阵逐列
+求和，镜像表按成对列合并成光度桶），加双光（BASE/ADD）矩阵逐格 vs 客户 PO。
+产出核对报告最终文案（build-report.ps1 Describe「数量」分支同模板）：
+  二维表小计实为「X」，应为「Y」（原因：明细合计为应填口径）
+  二维表数量标签实为「X」，应为「Y」（原因：明细合计为应填口径）
+  二维表数量实为「X」，应为「Y」（原因：客户PO为数量来源）
+弱证据（多个数量标签、矩阵异常值、超 2000 行）只进 notes 不硬判（legacy 会
+把这类挂成 Type=数量 的待确认 issue；28/32 单无此类单，Python 统一作软处理）。
+"""
+import os
+import re
+
+from .excel import read_sheets, cell_text
+
+_MAX_ROWS = 2000
+_RE_FIRST_NUM = re.compile(r'[+]?\d+(\.\d+)?')
+
+
+def _col_letter(n):
+    s = ''
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _fmt(v):
+    """legacy "$double" 插值：60.0 → '60'，2.5 → '2.5'。"""
+    if v is None:
+        return ''
+    return '%g' % float(v)
+
+
+def _plain_num(t):
+    r"""legacy '^\s*[+]?\d+(\.\d+)?\s*$'：SUB 格/矩阵格可当片数的值。"""
+    if re.fullmatch(r'[+]?\d+(\.\d+)?', (t or '').strip()):
+        return float(t.strip())
+    return None
+
+
+def convert_num(s):
+    """Convert-Num 移植（L1063）：普通/西语千分位点+小数逗号/千分位逗号/逗号小数。"""
+    if s is None:
+        return None
+    t = str(s).strip()
+    if not t:
+        return None
+    if re.fullmatch(r'[-+]?\d+(\.\d+)?', t):
+        return float(t)
+    # 西语：千分位点 + 小数逗号，例 1.234,56 → 1234.56
+    if re.fullmatch(r'[-+]?\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?', t):
+        return float(t.replace('.', '').replace(',', '.'))
+    # 国际千分位（无小数），例 1,200 → 1200
+    if re.fullmatch(r'[-+]?\d{1,3}(?:,\d{3})+', t):
+        return float(t.replace(',', ''))
+    # 美式：千分位逗号 + 小数点，例 1,234.56 → 1234.56
+    if re.fullmatch(r'[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?', t):
+        return float(t.replace(',', ''))
+    # 逗号小数（1–2 位），例 2,50 → 2.5
+    if re.fullmatch(r'[-+]?\d+,\d{1,2}', t):
+        return float(t.replace(',', '.'))
+    return None
+
+
+def _cells_of(row, cols):
+    out = []
+    for c in range(cols):
+        v = row[c] if c < len(row) else None
+        out.append(cell_text(v).strip())
+    return out
+
+
+def _cell_at(rows, r, c):
+    """1-based (r,c) 取格子原文（trim 后）。"""
+    if r < 1 or c < 1 or r > len(rows):
+        return ''
+    row = rows[r - 1]
+    if c > len(row):
+        return ''
+    return cell_text(row[c - 1]).strip()
+
+
+def _after_label(cells, targets):
+    """Get-AfterLabel 移植：列尾冒号后整格等于标签的最后一处，取其右第一个非空格。"""
+    idx = -1
+    for i, c in enumerate(cells):
+        cc = c.rstrip(':：').strip() if c else ''
+        if cc in targets:
+            idx = i
+    if idx < 0:
+        return ''
+    for i in range(idx + 1, len(cells)):
+        if cells[i] and cells[i] not in targets:
+            return cells[i]
+    return ''
+
+
+def sheet_qty(rows):
+    """Get-SheetQty 移植：单个 sheet 的三重数量校验。"""
+    total_rows_all = len(rows)
+    rows = rows[:_MAX_ROWS]
+    total_rows = len(rows)
+    cols = max((len(r) for r in rows), default=0)
+    info = {
+        'matrix_found': False, 'dual': False, 'header_row': -1, 'sub_row': -1,
+        'qty_cols': {}, 'hdr_label': {}, 'hdr_add': {},
+        'sub_cols': {}, 'sub_qty': None,
+        'label_qtys': [], 'label_qty': None, 'label_conflict': False,
+        'matrix_col_sum': {}, 'matrix_cells': {}, 'matrix_rows': {},
+        'bad_cells': [], 'row_capped': False,
+        'cell_qty': {}, 'base_rows': {}, 'add_cols': {},
+        'matrix_sum': 0.0, 'mirror_center': -1,
+        'col_mismatch': False,
+        'col_diffs': [], 'col_diff_locs': [], 'col_diff_briefs': [],
+        'sum_diff_text': '', 'mismatch': False,
+    }
+    if total_rows < 1 or cols < 1:
+        return info
+    info['row_capped'] = total_rows_all > _MAX_ROWS
+
+    # ---- 第一遍：表头（≥3 负光度列 或 BASE/ADD 双光标记）/ SUB 行 / 数量标签 ----
+    for r in range(1, total_rows + 1):
+        cells = _cells_of(rows[r - 1], cols)
+        joined = '|'.join(cells)
+        if not info['matrix_found']:
+            dual_mark = -1
+            neg_degs, deg_cols = [], []
+            for i, c in enumerate(cells):
+                if re.fullmatch(r'(BASE\s*/\s*ADD|ADD\s*/\s*BASE|BASE\s*ADD|ADD\s*BASE)', c):
+                    dual_mark = i
+                if re.fullmatch(r'-\d+(\.\d+)?', c):
+                    neg_degs.append(i)
+                if re.fullmatch(r'-?\d+(\.\d+)?', c):
+                    deg_cols.append(i + 1)
+            if dual_mark >= 0:
+                # 双光：列头是 ADD（+0.75…，0.5<n<30），行头是 BASE（200/400/600/800）
+                shift_cols = []
+                for c in range(dual_mark + 1, len(cells)):
+                    n = _plain_num(cells[c])
+                    if n is not None and 0.5 < n < 30:
+                        shift_cols.append(c)
+                if len(shift_cols) >= 2:
+                    info['header_row'] = r
+                    info['matrix_found'] = True
+                    info['dual'] = True
+                    for c in shift_cols:
+                        info['qty_cols'][c + 1] = True
+                        info['hdr_label'][c + 1] = cells[c]
+                        info['hdr_add'][c + 1] = '%.2f' % float(cells[c])
+            elif len(neg_degs) >= 3:
+                info['header_row'] = r
+                info['matrix_found'] = True
+                for c in deg_cols:
+                    info['qty_cols'][c] = True
+                    info['hdr_label'][c] = cells[c - 1]
+        if info['sub_row'] < 0 and re.search(r'小计|合计|SUB|TOTAL|总计', joined, re.I):
+            info['sub_row'] = r
+            for c in range(1, cols + 1):
+                n = _plain_num(_cell_at(rows, r, c))
+                if n is not None and 0 < n <= 5000:
+                    info['sub_cols'][c] = n
+        if re.search(r'数量|片数', joined):
+            v = _after_label(cells, ('数量', '片数'))
+            if v:
+                m = _RE_FIRST_NUM.search(v)
+                if m:
+                    info['label_qtys'].append(float(m.group(0)))
+    info['label_qtys'] = sorted(set(info['label_qtys']))
+    if info['label_qtys']:
+        info['label_qty'] = info['label_qtys'][0]
+    info['label_conflict'] = len(info['label_qtys']) > 1
+
+    # SUB 合计：只统计表头度数范围内的列
+    if info['sub_row'] > 0:
+        s = 0.0
+        if info['qty_cols']:
+            for c in info['qty_cols']:
+                s += info['sub_cols'].get(c, 0)
+        else:
+            s = sum(info['sub_cols'].values())
+        if s > 0:
+            info['sub_qty'] = s
+
+    # ---- 第二遍：矩阵区逐列求和（含 SUB 为 0/空的列） ----
+    matrix_end = info['sub_row'] - 1 if info['sub_row'] > info['header_row'] else total_rows
+    if info['matrix_found'] and info['header_row'] > 0:
+        for r in range(info['header_row'] + 1, matrix_end + 1):
+            cells = _cells_of(rows[r - 1], cols)
+            non_empty = [c for c in cells if c]
+            if not non_empty:
+                continue
+            if all(re.fullmatch(r'-?\d+\.\d{2}', c) for c in non_empty):
+                continue  # 整行都是度数标签
+            row_base = None
+            if info['dual']:
+                for c in range(min(3, cols)):
+                    m = re.fullmatch(r'(\d{2,3})(\.0+)?', cells[c]) if cells[c] else None
+                    if m:
+                        bn = int(m.group(1))
+                        if 50 <= bn <= 1000:
+                            row_base = bn
+                            break
+                if row_base is None:
+                    continue
+            for c in list(info['qty_cols']):
+                v = _cell_at(rows, r, c)
+                if not v:
+                    continue
+                n = _plain_num(v)
+                if n is not None and 0 < n <= 1000:
+                    letter = _col_letter(c)
+                    if info['dual']:
+                        add_v = info['hdr_add'].get(c, '')
+                        key = '%d|%s' % (int(row_base), add_v)
+                        info['cell_qty'][key] = info['cell_qty'].get(key, 0) + n
+                        if not info['base_rows'].get(str(int(row_base))):
+                            info['base_rows'][str(int(row_base))] = r
+                        if add_v and add_v not in info['add_cols']:
+                            info['add_cols'][add_v] = letter
+                    else:
+                        info['matrix_col_sum'][c] = info['matrix_col_sum'].get(c, 0) + n
+                        info['matrix_cells'].setdefault(c, []).append(
+                            '%s%d=%s' % (letter, r, cell_text(_raw_at(rows, r, c)).strip()))
+                        info['matrix_rows'].setdefault(c, []).append(r)
+                elif re.search(r'\d', v):
+                    if len(info['bad_cells']) < 8:
+                        info['bad_cells'].append('R%d%s「%s」' % (r, _col_letter(c), v))
+    if info['dual'] and info['cell_qty']:
+        info['matrix_sum'] = sum(info['cell_qty'].values())
+    elif info['matrix_found'] and info['matrix_col_sum']:
+        info['matrix_sum'] = sum(info['matrix_col_sum'].values())
+
+    # ---- 镜像矩阵检测：表头文本中心标记 (-/+)，成对列合并成光度桶 ----
+    if info['matrix_found'] and info['header_row'] > 0:
+        for c in range(1, cols + 1):
+            if re.fullmatch(r'\(\s*[-+]\s*/\s*[-+]\s*\)', _cell_at(rows, info['header_row'], c)):
+                info['mirror_center'] = c
+                break
+
+    # ---- 逐列对比：SUB vs 明细求和（双光无每列小计，跳过） ----
+    mirror_pairs = []
+    if not info['dual'] and info['matrix_found'] and info['qty_cols'] and info['sub_row'] > 0:
+        if info['mirror_center'] > 0:
+            left = sorted(c for c in info['qty_cols'] if c < info['mirror_center'])
+            right = sorted((c for c in info['qty_cols'] if c > info['mirror_center']), reverse=True)
+            for lc, rc in zip(left, right):
+                mirror_pairs.append((lc, rc))
+        col_mismatch = False
+        if info['mirror_center'] > 0 and mirror_pairs:
+            for lc, rc in mirror_pairs:
+                ms = sum(info['matrix_col_sum'].get(c, 0) for c in (lc, rc))
+                sv = sum(info['sub_cols'].get(c, 0) for c in (lc, rc))
+                if abs(ms - sv) > 0.0001:
+                    col_mismatch = True
+                    break
+        else:
+            for c in info['qty_cols']:
+                ms = info['matrix_col_sum'].get(c, 0)
+                sv = info['sub_cols'].get(c, 0)
+                if abs(ms - sv) > 0.0001:
+                    col_mismatch = True
+                    break
+        info['col_mismatch'] = col_mismatch
+        if col_mismatch:
+            if info['mirror_center'] > 0 and mirror_pairs:
+                for lc, rc in mirror_pairs:
+                    ms = sum(info['matrix_col_sum'].get(c, 0) for c in (lc, rc))
+                    sv = sum(info['sub_cols'].get(c, 0) for c in (lc, rc))
+                    if abs(ms - sv) <= 0.0001:
+                        continue
+                    ll, rl = _col_letter(lc), _col_letter(rc)
+                    hdr_l = str(info['hdr_label'].get(lc, '') or '').strip()
+                    pair_txt = '%s/%s 列' % (ll, rl) + \
+                        ('（光度 %s 镜像对）' % hdr_l if hdr_l else '（镜像对）')
+                    cells_all = []
+                    for c in (lc, rc):
+                        cells_all += info['matrix_cells'].get(c, [])
+                    shown = cells_all[:8]
+                    cells_desc = ('明细格无片数' if not shown else
+                                  '、'.join(shown) + (' 等 %d 格' % len(cells_all)
+                                                      if len(cells_all) > 8 else ''))
+                    d = ms - sv
+                    dire = '明细多 %s' % _fmt(d) if d > 0 else '明细少 %s' % _fmt(abs(d))
+                    info['col_diffs'].append(
+                        '%s：小计 %s，明细合计 %s（%s），%s' % (pair_txt, _fmt(sv), _fmt(ms), cells_desc, dire))
+                    info['col_diff_locs'].append(
+                        '%s（小计主要在 %s%d，明细 %s/%s 两臂）' % (pair_txt, ll, info['sub_row'], ll, rl))
+                    info['col_diff_briefs'].append(
+                        '%s，小计 %s、明细合计 %s，差 %s' % (pair_txt, _fmt(sv), _fmt(ms), _fmt(abs(d))))
+            else:
+                for c in sorted(info['qty_cols']):
+                    ms = info['matrix_col_sum'].get(c, 0)
+                    sv = info['sub_cols'].get(c, 0)
+                    if abs(ms - sv) <= 0.0001:
+                        continue
+                    letter = _col_letter(c)
+                    hdr = str(info['hdr_label'].get(c, '') or '').strip()
+                    hdr_txt = '（光度 %s）' % hdr if hdr else ''
+                    cells_all = info['matrix_cells'].get(c, [])
+                    shown = cells_all[:8]
+                    cells_txt = ('明细格无片数' if not shown else
+                                 '、'.join(shown) + (' 等 %d 格' % len(cells_all)
+                                                     if len(cells_all) > 8 else ''))
+                    rng = ''
+                    rs = info['matrix_rows'].get(c) or []
+                    if rs:
+                        rng = '%s%d' % (letter, rs[0]) if rs[0] == rs[-1] \
+                            else '%s%d:%s%d' % (letter, rs[0], letter, rs[-1])
+                    d = ms - sv
+                    dire = '明细多 %s' % _fmt(d) if d > 0 else '明细少 %s' % _fmt(abs(d))
+                    info['col_diffs'].append(
+                        '%s 列%s：小计 %s%d 填 %s，明细合计 %s（%s），%s'
+                        % (letter, hdr_txt, letter, info['sub_row'], _fmt(sv), _fmt(ms), cells_txt, dire))
+                    info['col_diff_locs'].append(
+                        '%s 列%s（小计格 %s%d%s）'
+                        % (letter, hdr_txt, letter, info['sub_row'],
+                           ('，明细 %s' % rng) if rng else ''))
+                    info['col_diff_briefs'].append(
+                        '%s 列%s，小计 %s、明细合计 %s，差 %s'
+                        % (letter, hdr_txt, _fmt(sv), _fmt(ms), _fmt(abs(d))))
+
+    # ---- 合计层面不一致（无逐列差异时）：标签/小计/明细合计三值互校 ----
+    vals = []
+    if info['sub_qty'] is not None:
+        vals.append(info['sub_qty'])
+    vals += info['label_qtys']
+    if info['matrix_found'] and info['matrix_sum'] > 0:
+        vals.append(info['matrix_sum'])
+    sum_mismatch = len(vals) >= 2 and len(set(vals)) > 1
+    if sum_mismatch:
+        parts = []
+        if info['sub_qty'] is not None:
+            parts.append('小计 %s' % _fmt(info['sub_qty']))
+        for lq in info['label_qtys']:
+            parts.append('数量标签 %s' % _fmt(lq))
+        if info['matrix_found'] and info['matrix_sum'] > 0:
+            parts.append('明细合计 %s' % _fmt(info['matrix_sum']))
+        info['sum_diff_text'] = '合计对不上：' + ' / '.join(parts)
+    info['mismatch'] = bool(info['col_mismatch'] or sum_mismatch)
+    return info
+
+
+def _raw_at(rows, r, c):
+    if r < 1 or c < 1 or r > len(rows):
+        return None
+    row = rows[r - 1]
+    if c > len(row):
+        return None
+    return row[c - 1]
+
+
+def po_dual_cells(po_file):
+    """PO 第一个 sheet 的 BASE/ADD 双光矩阵逐格（legacy L1662–1712）。
+
+    返回 ({'400|3.00': 数量, ...}, 位置说明)。
+    """
+    if not po_file or not os.path.isfile(po_file):
+        return {}, ''
+    try:
+        sheets = read_sheets(po_file)
+    except Exception:
+        return {}, ''
+    if not sheets:
+        return {}, ''
+    sname, rows = next(iter(sheets.items()))
+    rows = rows[:5000]
+    for ri, row in enumerate(rows):
+        mark_col = -1
+        for ci, v in enumerate(row):
+            if re.fullmatch(r'(ADD\s*/\s*BASE|BASE\s*/\s*ADD)', cell_text(v).strip(), re.I):
+                mark_col = ci
+                break
+        if mark_col < 0:
+            continue
+        base_cols = []
+        for ci in range(mark_col + 1, len(row)):
+            hv = cell_text(row[ci]).strip()
+            if re.fullmatch(r'\d{3}', hv):
+                bv = int(hv)
+                # 202/402/602/802 是「带左右眼」的 BASE 编码，对应 200/400/600/800
+                base_cols.append((ci, bv - 2 if bv % 100 == 2 else bv))
+        if len(base_cols) < 2:
+            continue
+        dv = {}
+        for r2 in range(ri + 1, len(rows)):
+            row_b = rows[r2]
+            av = cell_text(row_b[mark_col]).strip() if mark_col < len(row_b) else ''
+            if re.fullmatch(r'(TOT|TOTAL|合计|小计|总计)', av, re.I):
+                break
+            if not re.fullmatch(r'\d{2,4}', av):
+                continue
+            an = int(av)
+            if an < 25 or an > 1000:
+                continue
+            add_key = '%.2f' % (an / 100.0)
+            for ci, base_v in base_cols:
+                qv = cell_text(row_b[ci]).strip() if ci < len(row_b) else ''
+                n = convert_num(qv)
+                if n is not None and n > 0:
+                    k = '%d|%s' % (base_v, add_key)
+                    dv[k] = dv.get(k, 0) + n
+        if dv:
+            loc = '%s / %s / 第 %d 行矩阵' % (os.path.basename(po_file), sname, ri + 1)
+            return dv, loc
+    return {}, ''
+
+
+def _describe_qty(detail):
+    """build-report.ps1 Describe「数量」分支同款正则 → 最终文案 msgs。
+
+    返回 [(text, should, actual), ...]（按 legacy 正则顺序、文本去重）。
+    """
+    msgs = []
+    for m in re.finditer(r'小计\s*([\d.]+)、明细合计\s*([\d.]+)', detail):
+        msgs.append(('二维表小计实为「%s」，应为「%s」（原因：明细合计为应填口径）'
+                     % (m.group(1), m.group(2)), m.group(2), m.group(1)))
+    for m in re.finditer(r'数量标签\s*([\d.]+)\s*/\s*明细合计\s*([\d.]+)', detail):
+        msgs.append(('二维表数量标签实为「%s」，应为「%s」（原因：明细合计为应填口径）'
+                     % (m.group(1), m.group(2)), m.group(2), m.group(1)))
+    for m in re.finditer(r'PO\s*([\d.]+)、二维表\s*([\d.]+)', detail):
+        msgs.append(('二维表数量实为「%s」，应为「%s」（原因：客户PO为数量来源）'
+                     % (m.group(2), m.group(1)), m.group(1), m.group(2)))
+    seen, uniq = set(), []
+    for t, s, a in msgs:
+        if t not in seen:
+            seen.add(t)
+            uniq.append((t, s, a))
+    return uniq
+
+
+def check_order_qty(mf, po_files=None):
+    """一个订单的二维表数量判定；返回 (findings, notes)。
+
+    findings 与 legacy 数量 issue 同构（每单最多一条硬判定）：
+      {'step_name': '二维表填位', 'level': '不一致', 'detail': 最终文案,
+       'should': ..., 'actual': ..., 'locations': [qtyLoc]}
+    notes: 弱证据（数量标签冲突/矩阵异常值/行截断）。
+    """
+    notes = []
+    if not mf:
+        return [], notes
+    try:
+        sheets = read_sheets(mf)
+    except Exception:
+        return [], notes
+    mismatch_details, mismatch_locs, mismatch_briefs = [], [], []
+    qty_warnings = []
+    merge_dv, dv_base_rows, dv_add_cols = {}, {}, {}
+    for sname, rows in sheets.items():
+        sname = re.sub(r'^#', '', sname)
+        if '每套' in sname or '套数' in sname:
+            continue  # 辅助页（每套数量）与小计 sheet 内容相同，计入会翻倍
+        try:
+            info = sheet_qty(rows)
+        except Exception:
+            continue
+        if info['row_capped']:
+            qty_warnings.append('%s 数据超过 2000 行，仅核对前 2000 行' % sname)
+        if info['label_conflict']:
+            qty_warnings.append('%s 有多个数量标签（%s）' % (
+                sname, ' / '.join(_fmt(x) for x in info['label_qtys'])))
+        if info['bad_cells']:
+            qty_warnings.append('%s 矩阵有无法当片数解析的值：%s' % (
+                sname, '、'.join(info['bad_cells'])))
+        if info['mismatch']:
+            if info['col_diffs']:
+                mismatch_details.append('「%s」%s' % (sname, '；'.join(info['col_diffs'])))
+                mismatch_locs.append('%s / %s' % (sname, '；'.join(info['col_diff_locs'])))
+                mismatch_briefs += info['col_diff_briefs']
+            elif info['sum_diff_text']:
+                mismatch_details.append('「%s」%s' % (sname, info['sum_diff_text']))
+                mismatch_locs.append(sname)
+                mismatch_briefs.append(info['sum_diff_text'])
+            else:
+                mismatch_details.append('「%s」小计与数量标签/明细合计不一致' % sname)
+                mismatch_locs.append(sname)
+                mismatch_briefs.append('小计与数量标签/明细合计不一致')
+        if info['dual'] and info['cell_qty']:
+            for k, v in info['cell_qty'].items():
+                merge_dv[k] = merge_dv.get(k, 0) + v
+            for k, r in info['base_rows'].items():
+                dv_base_rows.setdefault(k, r)
+            for k, letter in info['add_cols'].items():
+                dv_add_cols.setdefault(k, letter)
+    for w in qty_warnings:
+        notes.append(w)
+
+    # ---- 双光矩阵逐格：二维表每格 vs PO 同格（只比总数会互相抵消） ----
+    po_dv = {}
+    for pf in (po_files or []):
+        dv, _loc = po_dual_cells(pf)
+        for k, v in dv.items():
+            po_dv[k] = po_dv.get(k, 0) + v
+    dv_diffs = []
+    if merge_dv and po_dv:
+        for k in sorted(set(merge_dv) | set(po_dv)):
+            mv = merge_dv.get(k, 0)
+            pv = po_dv.get(k, 0)
+            if abs(mv - pv) < 0.0001:
+                continue
+            b_key, a_key = k.split('|', 1)
+            letter = dv_add_cols.get(a_key, '')
+            row_n = dv_base_rows.get(b_key, '')
+            cell_ref = '%s%s' % (letter, row_n) if letter and row_n else ''
+            dv_diffs.append({'base': b_key, 'add': a_key, 'merge': mv, 'po': pv,
+                             'cell': cell_ref, 'delta': abs(pv - mv)})
+
+    if not mismatch_details and not dv_diffs:
+        return [], notes
+
+    matrix_label_mismatch = bool(mismatch_details)
+    qty_items = []
+    qty_evidence = []
+    for b in mismatch_briefs:
+        if len(qty_items) < 2:
+            qty_items.append(b)
+    if matrix_label_mismatch:
+        qty_evidence += mismatch_locs
+    dv_evidence = []
+    for dd in sorted(dv_diffs, key=lambda x: -x['delta']):
+        if dd['po'] > dd['merge']:
+            dire = '少 %s' % _fmt(dd['delta'])
+        elif dd['po'] < dd['merge']:
+            dire = '多 %s' % _fmt(dd['delta'])
+        else:
+            dire = '相等'
+        qty_items.append('BASE%s ADD+%s：PO %s、二维表 %s，%s（%s）' % (
+            dd['base'], dd['add'], _fmt(dd['po']), _fmt(dd['merge']), dire,
+            ('小计格 %s' % dd['cell']) if dd['cell'] else '该格为空'))
+        pos = '二维表 %s 格' % dd['cell'] if dd['cell'] else '二维表该格为空'
+        ev = '双光矩阵 BASE%s/ADD+%s（%s）：PO %s，二维表 %s，差 %s' % (
+            dd['base'], dd['add'], pos, _fmt(dd['po']), _fmt(dd['merge']), _fmt(dd['delta']))
+        dv_evidence.append(ev)
+    qty_evidence += dv_evidence
+
+    # ---- 三段式 detail（legacy qtyLead/qtyItems/guide），供 Describe 正则抽取 ----
+    lead_parts = []
+    if dv_diffs:
+        lead_parts.append('双光矩阵 %d 格差 %s 副' % (
+            len(dv_diffs), _fmt(sum(d['delta'] for d in dv_diffs))))
+    if matrix_label_mismatch:
+        lead_parts.append('内部小计与明细不等')
+    lead = '数量对不上：' + '、'.join(lead_parts) if lead_parts else '数量对不上'
+
+    def _delta_key(item):
+        m = re.search(r'(?:差|少|多)\s*([\d.]+)', item)
+        return float(m.group(1)) if m else 0
+
+    sorted_items = sorted(qty_items, key=_delta_key, reverse=True)
+    marks = '①②③④⑤⑥⑦⑧⑨'
+    num_txt = ['%s %s' % (marks[i], it) for i, it in enumerate(sorted_items[:3])]
+    extra = max(0, len(sorted_items) - 3)
+    if extra:
+        num_txt.append('另 %d 处见 Excel「问题清单」页' % extra)
+    guide = ('请核对上方 %d 处，改完告诉我重跑。' % len(sorted_items)
+             if sorted_items else '请核对来源单据与二维表数量，改完告诉我重跑。')
+    detail = lead + '。' + '；'.join(num_txt) + '。' + guide
+    if len(detail) > 300:
+        detail = detail[:297] + '…'
+
+    msgs = _describe_qty(detail)
+    merge_leaf = os.path.basename(mf)
+    locations = [' / '.join([merge_leaf] + [e for e in qty_evidence[:3] if e])]
+    if msgs:
+        texts = []
+        shoulds, actuals = [], []
+        for t, s, a in msgs:
+            texts.append(t)
+            if s not in shoulds:
+                shoulds.append(s)
+            if a not in actuals:
+                actuals.append(a)
+        finding = {'step_name': '二维表填位', 'level': '不一致',
+                   'detail': '；'.join(texts),
+                   'should': '；'.join(shoulds), 'actual': '；'.join(actuals),
+                   'locations': locations}
+        findings = [finding]
+    else:
+        # 无法定位具体格子（如 PO/二维表口径差）：软短句，不套硬模板
+        findings = [{'step_name': '二维表填位', 'level': '需人工复核',
+                     'detail': '数量差异未能定位；请按原单核对数量后重跑',
+                     'should': '—', 'actual': '—', 'locations': locations}]
+    return findings, notes
