@@ -16,13 +16,13 @@
 ## 命令
 
 ```bash
-python python/standard_audit.py --standard "C:\orders\订单核对标准化空表-已填写.xlsx" --pi "C:\orders\PI-ORDER.xlsx" -o "C:\orders\输出\标准表核对"
+python python/standard_audit.py "C:\orders\订单核对标准化空表-已填写.xlsx" -pi "C:\orders\PI-ORDER.xlsx" -o "C:\orders\输出\标准表核对\standard_audit.json"
 ```
 
 只校验标准表、不传 PI：
 
 ```bash
-python python/standard_audit.py --standard "C:\orders\标准表.xlsx" -o "C:\orders\输出\标准表校验"
+python python/standard_audit.py "C:\orders\标准表.xlsx" -o "C:\orders\输出\标准表校验\standard_audit.json"
 ```
 
 ## D 页最低字段

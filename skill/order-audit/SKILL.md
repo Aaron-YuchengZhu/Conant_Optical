@@ -100,14 +100,14 @@ python python/bootstrap.py --doctor
 
 ### 标准表路线（Python）
 
-统一入口：`python/python/standard_audit.py`（2.6.0 起为 standard-audit.ps1 的全量 Python 移植，双引擎已逐项对齐）。
+统一入口：`python/standard_audit.py`（2.6.0 起为 standard-audit.ps1 的全量 Python 移植，双引擎已逐项对齐）。
 
 ```bash
 # 标准表 D 页 vs PI
-python python/standard_audit.py --standard "C:\orders\标准表.xlsx" --pi "C:\orders\PI.xlsx" -o "C:\orders\输出\标准表"
+python python/standard_audit.py "C:\orders\标准表.xlsx" -pi "C:\orders\PI.xlsx" -o "C:\orders\输出\标准表\standard_audit.json"
 
 # router 自动选路（包内有标准表即走此路）
-python python/router.py "C:\orders\EU" -o "C:\orders\输出"
+python router.py "C:\orders\EU" -o "C:\orders\输出"
 ```
 
 ## 运行纪律（优先级最高）
@@ -123,15 +123,17 @@ python python/router.py "C:\orders\EU" -o "C:\orders\输出"
 
 ```bash
 # legacy 判定线：PO + 合并二维表 + PI（批量 ≥2 张二维表自动选此路）
-python python/router.py "C:\orders\EU" -o "C:\orders\输出" --mapping "C:\orders\客户信息汇总（中英文对照）.xlsx"
+python router.py "C:\orders\EU" -o "C:\orders\输出" --mapping "C:\orders\客户信息汇总（中英文对照）.xlsx"
 
 # 标准表路线：标准表 D 页 + PI
-python python/standard_audit.py --standard "C:\orders\标准表.xlsx" --pi "C:\orders\PI.xlsx" -o "C:\orders\输出\标准表"
+python python/standard_audit.py "C:\orders\标准表.xlsx" -pi "C:\orders\PI.xlsx" -o "C:\orders\输出\标准表\standard_audit.json"
 ```
+
+（`-pi` 省略时只校验标准表、不核对 PI。）
 
 **最简单用法（用户给测试文件或文件夹 → 直接出报告）**：把要核的 PO / 二维表 / PI 放进一个文件夹，然后
 ```bash
-python python/router.py "C:\orders\这一批" -o "C:\orders\输出"
+python router.py "C:\orders\这一批" -o "C:\orders\输出"
 ```
 即可在该目录下得到 `核对报告.xlsx`（一页：运行情况 + 问题清单），无需手工分步。输入既可以是单文件所在目录，也可以是含多单的文件夹；缺对照表时本单品名记「待确认」，不影响其余核对。
 
@@ -181,8 +183,8 @@ PO 模板：SPH/CYL 矩阵型（行 SPH、列 CYL、底部 `SUB` 合计）、Dia
 | [quantity-matrix](references/quantity-matrix.md) | 数量矩阵/双光 BASE×ADD/每套数量去重/三段式提示 |
 | [name-mapping](references/name-mapping.md) | 品名分级匹配、别名表、证据链、U8、待甄别 |
 | [csv-formats](references/csv-formats.md) | CSV/EDI 分隔符、编码、引号、数字标点、多份 PO 合并 |
-| [manifest-guide](references/manifest-guide.md) | manifest 字段、PoKey 拆单、PI 豁免、-OrderPattern |
-| [baseline](references/baseline.md) | 文件基准/对照表基准、-Accept* 纪律、文件变动 |
+| [manifest-guide](references/manifest-guide.md) | manifest 字段、PoKey 拆单、PI 豁免、订单段筛选 |
+| [baseline](references/baseline.md) | 文件基准/对照表基准、--accept-* 纪律、文件变动 |
 | [report-output](references/report-output.md) | 1 页结构（运行情况+问题清单）、业务员核对流程分组、应为/实际、位置简称、换行自适应、摘要模板、对话交付 |
 | [standard-table](references/standard-table.md) | 可选标准表入口、D 页最低字段、数量口径与 PI 核验限制 |
 
