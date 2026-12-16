@@ -946,14 +946,44 @@ def check_order(order, po_file, po_info, merge_file, sheets, iv, mapping,
                     _sig_diff_text(diff_a, diff_b)):
                 fields.append((m.group(1), m.group(2), m.group(3)))
         conflict_text = '；'.join(c['conflict']['text'] for c in sheet_conflicts)
-        if fields:
-            texts, shoulds, actuals = [], [], []
-            for f, old, new in fields:
-                old_v = '空' if old == '未写' else old
-                new_v = '空' if new == '未写' else new
-                texts.append('二维表品名%s实为「%s」，应为「%s」' % (f, new_v, old_v))
-                shoulds.append(old_v)
-                actuals.append(new_v)
+        texts, shoulds, actuals = [], [], []
+        # 直径应为值收敛（2.6.2 需求1）：对照表是 65/70/75 系列口径时，
+        # 优先用同 sheet 冲突另一派品名的直径段定单一应为值（改数者漏改
+        # 的那派就是本单真实直径），其次用客户PO 品名直径段；都缺才保留
+        # 集合并加「需人工确认本单直径」提示。
+        for f, old, new in fields:
+            old_v = '空' if old == '未写' else old
+            new_v = '空' if new == '未写' else new
+            if f == '直径' and '/' in old_v and old_v != '空':
+                alt_dia = None
+                alts = []
+                for cf in sheet_conflicts:
+                    first_sig = product_sig(cf['conflict']['first_value'])
+                    for sh in sheets:
+                        if sh['sheet'] != cf['sheet']:
+                            continue
+                        for pc in (sh.get('prod_cells') or []):
+                            if pc['sig'] != first_sig:
+                                d = sig_part(pc['sig'], 4)
+                                if d:
+                                    alts.append(d)
+                if alts and len(set(alts)) == 1:
+                    alt_dia = alts[0]
+                if not alt_dia and po_product_name:
+                    d = sig_part(product_sig(po_product_name), 4)
+                    if d and '/' not in d:
+                        alt_dia = d
+                if alt_dia and alt_dia in old_v:
+                    old_v = alt_dia
+                    if old_v == new_v:
+                        # 收敛后实为即应为：该直径段本无差异，剔除不报
+                        continue
+                elif '/' in old_v:
+                    old_v = old_v + '（对照表为系列口径，需人工确认本单直径）'
+            texts.append('二维表品名%s实为「%s」，应为「%s」' % (f, new_v, old_v))
+            shoulds.append(old_v)
+            actuals.append(new_v)
+        if texts:
             step = '直径归类' if any(f[0] == '直径' for f in fields) else '二维表填位'
             findings.append(_mk_issue(
                 step=step, status='不一致',

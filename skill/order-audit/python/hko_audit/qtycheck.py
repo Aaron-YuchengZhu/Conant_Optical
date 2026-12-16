@@ -112,6 +112,8 @@ def sheet_qty(rows, strict=False, profile='hko'):
         'sub_cols': {}, 'sub_qty': None,
         'label_qtys': [], 'label_qty': None, 'label_conflict': False,
         'matrix_col_sum': {}, 'matrix_cells': {}, 'matrix_rows': {},
+        'cell_tags': {}, 'row_labels': {}, 'row_head_col': -1,
+        'col_diff_tagtxts': [], 'col_diff_data': [],
         'bad_cells': [], 'row_capped': False,
         'cell_qty': {}, 'base_rows': {}, 'add_cols': {},
         'matrix_sum': 0.0, 'mirror_center': -1,
@@ -181,6 +183,15 @@ def sheet_qty(rows, strict=False, profile='hko'):
         info['label_qty'] = info['label_qtys'][0]
     info['label_conflict'] = len(info['label_qtys']) > 1
 
+    # SPH 行头列（2.6.2 需求2a）：单光矩阵表头行里写着 SPH/CYL 的列即行头，
+    # 行号 → SPH 值记入 row_labels，供明细格定位（如 J18(SPH-2.75/CYL0.00)）。
+    if info['matrix_found'] and not info['dual'] and info['header_row'] > 0:
+        for c in range(1, cols + 1):
+            t = _cell_at(rows, info['header_row'], c)
+            if t and re.search(r'SPH\s*/\s*CYL', t, re.I):
+                info['row_head_col'] = c
+                break
+
     # SUB 合计：只统计表头度数范围内的列
     if info['sub_row'] > 0:
         s = 0.0
@@ -202,6 +213,12 @@ def sheet_qty(rows, strict=False, profile='hko'):
                 continue
             if all(re.fullmatch(r'-?\d+\.\d{2}', c) for c in non_empty):
                 continue  # 整行都是度数标签
+            # 行头 SPH（2.6.2 需求2a）：行头列的度数值记入 row_labels
+            if info['row_head_col'] > 0:
+                hv = _cell_at(rows, r, info['row_head_col'])
+                hv = hv.strip() if hv else ''
+                if hv and re.fullmatch(r'-?\d+(\.\d+)?', hv):
+                    info['row_labels'][r] = hv
             row_base = None
             if info['dual']:
                 for c in range(min(3, cols)):
@@ -232,6 +249,14 @@ def sheet_qty(rows, strict=False, profile='hko'):
                         info['matrix_col_sum'][c] = info['matrix_col_sum'].get(c, 0) + n
                         info['matrix_cells'].setdefault(c, []).append(
                             '%s%d=%s' % (letter, r, cell_text(_raw_at(rows, r, c)).strip()))
+                        # cell_tags（2.6.2 需求2a）：带 SPH/CYL 的定位标签，与
+                        # matrix_cells 平行（后者格式被镜像侧别解析依赖，不动）。
+                        sph = str(info['row_labels'].get(r, '') or '').strip()
+                        cyl = str(info['hdr_label'].get(c, '') or '').strip()
+                        tag = ('(SPH%s/CYL%s)' % (sph, cyl)) if (sph and cyl) else ''
+                        info['cell_tags'].setdefault(c, []).append(
+                            '%s%d%s=%s' % (letter, r, tag,
+                                           cell_text(_raw_at(rows, r, c)).strip()))
                         info['matrix_rows'].setdefault(c, []).append(r)
                 elif re.search(r'\d', v):
                     if len(info['bad_cells']) < 8:
@@ -361,6 +386,12 @@ def sheet_qty(rows, strict=False, profile='hko'):
                         '%s（小计主要在 %s%d，明细 %s/%s 两臂）' % (pair_txt, ll, info['sub_row'], ll, rl))
                     info['col_diff_briefs'].append(
                         '%s，小计 %s、明细合计 %s，差 %s' % (pair_txt, _fmt(sv), _fmt(ms), _fmt(abs(d))))
+                    _tags = []
+                    for c in (lc, rc):
+                        _tags += info['cell_tags'].get(c, [])
+                    info['col_diff_tagtxts'].append(
+                        '、'.join(_tags[:8]) + (' 等 %d 格' % len(_tags) if len(_tags) > 8 else ''))
+                    info['col_diff_data'].append({'sv': sv, 'ms': ms})
             else:
                 for c in sorted(info['qty_cols']):
                     ms = info['matrix_col_sum'].get(c, 0)
@@ -392,6 +423,10 @@ def sheet_qty(rows, strict=False, profile='hko'):
                     info['col_diff_briefs'].append(
                         '%s 列%s，小计 %s、明细合计 %s，差 %s'
                         % (letter, hdr_txt, _fmt(sv), _fmt(ms), _fmt(abs(d))))
+                    _tags = info['cell_tags'].get(c, [])
+                    info['col_diff_tagtxts'].append(
+                        '、'.join(_tags[:8]) + (' 等 %d 格' % len(_tags) if len(_tags) > 8 else ''))
+                    info['col_diff_data'].append({'sv': sv, 'ms': ms})
 
     # ---- 合计层面不一致（无逐列差异时）：标签/小计/明细合计三值互校 ----
     vals = []
@@ -526,6 +561,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
     qty_warnings = []
     power_findings = []
     mirror_items = []
+    sheet_flip_ctx = []  # 2b 方向判定素材（2.6.2）
     sheet_eff_qtys = []  # legacy $mergeSheets[].Qty：SUB 优先 → 标签 → 明细合计
     merge_dv, dv_base_rows, dv_add_cols = {}, {}, {}
     merge_leaf = os.path.basename(mf)
@@ -589,6 +625,19 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
                 mismatch_details.append('「%s」小计与数量标签/明细合计不一致' % sname)
                 mismatch_locs.append(sname)
                 mismatch_briefs.append('小计与数量标签/明细合计不一致')
+            # 2b 方向判定素材（2.6.2）：sheet 级小计/明细合计用于方向裁定
+            # （SUB 行整体 vs 明细区整体），列级数字对用于反转 msgs 文案；
+            # loc_idx 对应 mismatch_locs（同一 sheet 多列共用一条 loc）。
+            if not info['dual'] and info['matrix_found']:
+                cols_ctx = []
+                for i, cd in enumerate(info['col_diff_data']):
+                    cols_ctx.append((cd['sv'], cd['ms'],
+                                     info['col_diff_tagtxts'][i]
+                                     if i < len(info['col_diff_tagtxts']) else None))
+                if info['sub_qty'] is not None and info['matrix_sum'] > 0:
+                    sheet_flip_ctx.append({'sv': info['sub_qty'], 'ms': info['matrix_sum'],
+                                           'cols': cols_ctx,
+                                           'loc_idx': len(mismatch_locs) - 1})
         if info['dual'] and info['cell_qty']:
             for k, v in info['cell_qty'].items():
                 merge_dv[k] = merge_dv.get(k, 0) + v
@@ -685,6 +734,36 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             and abs(float(source_qty) - merge_qty_total) > 1e-4):
         ext_diff = float(source_qty) - merge_qty_total
 
+    # ---- 2b 方向判定（2.6.2）：内部小计/明细不一致时，用第三方合计裁定谁被改。
+    # 硬门槛保护：只在 source_qty 来自 PO（可信真值）时反转；PI 来源或缺失一律
+    # 保持 legacy 原口径（「小计实为」），避免 28/32 漂移。
+    flip_pairs = {}   # (_fmt(小计), _fmt(明细)) -> '明细被改'
+    flip_loc_tags = {}  # loc 索引 -> [差异明细格文本，多列累积]
+    if source_name == 'PO' and source_qty is not None:
+        _src = float(source_qty)
+        for ctx in sheet_flip_ctx:
+            sv, ms = ctx['sv'], ctx['ms']
+            sub_hit = abs(_src - sv) <= 0.0001
+            ms_hit = abs(_src - ms) <= 0.0001
+            if sub_hit and not ms_hit:
+                # 小计与 PO 一致、明细不一致 → 明细被改：该 sheet 差异列的
+                # 文案按「明细合计实为、小计应为」反转。
+                pairs = ctx['cols'] or [(sv, ms, None)]
+                for csv, cms, tags in pairs:
+                    flip_pairs[(_fmt(csv), _fmt(cms))] = '明细被改'
+                    if tags:
+                        flip_loc_tags.setdefault(ctx['loc_idx'], []).append(tags)
+            elif ms_hit and not sub_hit:
+                pairs = ctx['cols'] or [(sv, ms, None)]
+                for csv, cms, _t in pairs:
+                    flip_pairs[(_fmt(csv), _fmt(cms))] = '小计被改'  # 原口径，不反转
+        # loc 追加必须在 qty_evidence 拷贝 mismatch_locs 之前（字符串不可变，
+        # 后改 mismatch_locs 不影响已 extend 进 qty_evidence 的旧引用）。
+        for i, tags in flip_loc_tags.items():
+            tag_txt = '；差异明细格 ' + '；'.join(tags)
+            if i < len(mismatch_locs) and tag_txt not in mismatch_locs[i]:
+                mismatch_locs[i] = mismatch_locs[i] + tag_txt
+
     if not mismatch_details and not dv_diffs and ext_diff is None:
         return power_findings, notes
 
@@ -752,6 +831,20 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
         detail = detail[:297] + '…'
 
     msgs = _describe_qty(detail)
+    # 2b 文案反转（2.6.2）：「明细被改」时把「小计实为X 应为Y」改为
+    # 「明细合计实为Y 应为X」（原因：小计与来源合计一致）。
+    if flip_pairs:
+        new_msgs = []
+        for t, s, a in msgs:
+            m2 = re.fullmatch(
+                r'二维表小计实为「([\d.]+)」，应为「([\d.]+)」（原因：明细合计为应填口径）', t)
+            if m2 and flip_pairs.get((m2.group(1), m2.group(2))) == '明细被改':
+                sv, ms = m2.group(1), m2.group(2)
+                new_msgs.append(('二维表明细合计实为「%s」，应为「%s」（原因：小计与来源合计一致）'
+                                 % (ms, sv), sv, ms))
+            else:
+                new_msgs.append((t, s, a))
+        msgs = new_msgs
     locations = [' / '.join([merge_leaf] + [e for e in qty_evidence[:3] if e])]
     if msgs:
         texts = []

@@ -3,7 +3,9 @@ name: order-audit
 description: Audit optical lens orders from multiple customers via profiles by mapping product names across PO, internal task sheet (merge sheet) and PI/CI invoice, checking same product, quantity match and invoice price correctness. Use for 核价, 品名映射 or PI/PO/二维表 checks. Do not use to create invoices.
 ---
 
-> 版本：2.6.1（改数漏检修复：① fallback 分支（单二维表+单 PI 数量不符）不再绕过品名判定——判定段抽成公共函数 `_product_checks` 两条路径共用，并补数量硬 finding 写入 steps，报告不再全绿；② classify 新增 HKO 命名惯例识别（MXZ-单号+正负片后缀→PO_RAW 0.6），非 CONANT 客户原始订单不再被整文件丢弃；③ 品名四类判定的字段提取正则补「材质码」，材质 MR-8→MR-10 改动进报告；改数包 2611388 五项改动全部现形、2611392 补出材质行，28/32 与泛化 25 单逐单零漂移）
+> 版本：2.6.2（精度提升：① 直径应为值收敛单值——对照表为 65/70/75 系列口径时，优先取同 sheet 冲突另一派品名直径段定单一应为值，其次取客户PO 品名直径段，都缺保留集合并加「需人工确认本单直径」提示，收敛后实为即应得的直径段剔除不报；② 填位数量差定位到 SPH/CYL 具体格——单光矩阵读 K 列行头，差异明细格标签形如 `J18(SPH-2.75/CYL0.00)=15`（≤8 格全列、超出计数）；③ 报错方向修正——PO 合计确认时「小计实为X应为Y」反转为「明细合计实为Y应为X（原因：小计与来源合计一致）」，PI 合计或缺失保持原文案；2611392/2611388 验收通过，28 单零漂移、32 单 Issues 集合零漂移（3 单文本按需求变化）、泛化 24 单零漂移）
+>
+> 2.6.1（改数漏检修复：① fallback 分支（单二维表+单 PI 数量不符）不再绕过品名判定——判定段抽成公共函数 `_product_checks` 两条路径共用，并补数量硬 finding 写入 steps，报告不再全绿；② classify 新增 HKO 命名惯例识别（MXZ-单号+正负片后缀→PO_RAW 0.6），非 CONANT 客户原始订单不再被整文件丢弃；③ 品名四类判定的字段提取正则补「材质码」，材质 MR-8→MR-10 改动进报告；改数包 2611388 五项改动全部现形、2611392 补出材质行，28/32 与泛化 25 单逐单零漂移）
 >
 > 2.6.0（全 Python 迁移收口：PowerShell 路线退役——`app/scripts/*.ps1` 与 `run*.ps1/.cmd` 全部移入 `archive/deprecated/scripts/`，交付包不含任何 .ps1 运行依赖；统一入口 `app/router.py` 两路皆 Python——standard 路 `python/standard_audit.py`（standard-audit.ps1 786 行全量移植，与 ps1 双引擎在同样例 Summary 八项/Issues/Matches 逐项一致）、legacy 路 `python/run_audit.py`；Python 3.8+ 零 pip（`python/_vendor/` 随包），无 Excel COM、无 pwsh；全新目录解压 bootstrap --doctor 4/4，28/32 硬门槛 Issues 1/12 逐字节零漂移）
 >
