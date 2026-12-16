@@ -4,6 +4,16 @@
 
 ---
 
+## [2.6.1] — 2026-12-16
+
+改数漏检修复（手动改数测试包 `runs/testing/手动修改测试_20261216/` 暴露三类缺陷；28/32 逐字节零漂移）：
+
+- **BUG-1 fallback 分支整段绕过品名判定 + 不写 steps（P0）**：单二维表+单 PI 数量不符的 fallback（merge_first）直接构造结果并 return，namecheck/fivestep/同 sheet 自洽/光度矩阵全部被跳过，且只写 status/notes 不写 steps → 报告全绿。修复：判定段（namecheck→fivestep→自洽→光度→数量五类→金额勾稽）抽成公共函数 `_product_checks`，正常路径与 fallback 共用；fallback 再补「二维表合计 ≠ PI 总数量」硬 finding 写入 steps。2611388 五项改动（直径 75→85、折射率 1.60→1.74、膜层 SH-HT→EMI、材质 MR-8→MR-10、数量 10→5 合计差 -5）全部进报告。
+- **BUG-2 非 CONANT 客户 PO 被整文件 DROP（P1）**：朝日等客户的 `MXZ-<线>-<单号> FOR ... minus/plus.xls` 不含 PO/Order/CONANT 关键词，classify 判 DROP → 包内无 PO → 品名判定没有客户PO 锚点。修复：classify 新增 HKO 命名惯例规则（MXZ- 前缀或 FOR+数字 + minus/plus + .xls → PO_RAW 0.6）；矩阵能否展平仍由 parse_matrix_po 决定（茂信 Purchase Order 模板展平仍属已知边界）。
+- **BUG-3 材质码改动被字段提取正则丢掉（P1）**：`_sig_diff_text` 输出字段名是「材质码」，而 findings 提取正则只认「材质」→ 材质 MR-8→MR-10 差异静默丢弃（只在 notes）。修复：正则字段表补「材质码」。2611392 报告补出「二维表品名材质码实为「MR10」，应为「MR8」」。
+- **回归**：28 单 Issues 1 / 32 单 Issues 12 逐字节零漂移（audit_result.json 逐单零 diff + 核对报告 xl/* 全部件一致）；泛化 25 单与 2.6.0 快照逐单零 diff（无新增硬误报）；四个未改动对照包（32单_2611141/2611375、泛化_JZO-170/ZY-77）零误报。
+- **同步**：五处安装（app、archive/legacy_app/skill、.workbuddy、.workbuddy-ai、Documents/skills 文档备份）md5 一致；交付 `order-audit-v2.6.1.zip`（250 文件，零 ps1/_vendor_ocr/__pycache__）。
+
 ## [2.6.0] — 2026-12-15
 
 全 Python 迁移收口（阶段 4，结构性升级）：PowerShell 路线正式退役，交付形态变为 Python-only。

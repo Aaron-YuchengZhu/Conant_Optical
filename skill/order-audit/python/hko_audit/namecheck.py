@@ -942,7 +942,7 @@ def check_order(order, po_file, po_info, merge_file, sheets, iv, mapping,
         fields = []
         if diff_a and diff_b:
             for m in re.finditer(
-                    r'(直径|膜层|折射率|材质|基弯|光度)「([^」]*)」→「([^」]*)」',
+                    r'(直径|膜层|折射率|材质码|材质|基弯|光度)「([^」]*)」→「([^」]*)」',
                     _sig_diff_text(diff_a, diff_b)):
                 fields.append((m.group(1), m.group(2), m.group(3)))
         conflict_text = '；'.join(c['conflict']['text'] for c in sheet_conflicts)

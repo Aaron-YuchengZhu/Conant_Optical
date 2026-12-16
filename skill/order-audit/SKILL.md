@@ -3,7 +3,9 @@ name: order-audit
 description: Audit optical lens orders from multiple customers via profiles by mapping product names across PO, internal task sheet (merge sheet) and PI/CI invoice, checking same product, quantity match and invoice price correctness. Use for 核价, 品名映射 or PI/PO/二维表 checks. Do not use to create invoices.
 ---
 
-> 版本：2.6.0（全 Python 迁移收口：PowerShell 路线退役——`app/scripts/*.ps1` 与 `run*.ps1/.cmd` 全部移入 `archive/deprecated/scripts/`，交付包不含任何 .ps1 运行依赖；统一入口 `app/router.py` 两路皆 Python——standard 路 `python/standard_audit.py`（standard-audit.ps1 786 行全量移植，与 ps1 双引擎在同样例 Summary 八项/Issues/Matches 逐项一致）、legacy 路 `python/run_audit.py`；Python 3.8+ 零 pip（`python/_vendor/` 随包），无 Excel COM、无 pwsh；全新目录解压 bootstrap --doctor 4/4，28/32 硬门槛 Issues 1/12 逐字节零漂移）
+> 版本：2.6.1（改数漏检修复：① fallback 分支（单二维表+单 PI 数量不符）不再绕过品名判定——判定段抽成公共函数 `_product_checks` 两条路径共用，并补数量硬 finding 写入 steps，报告不再全绿；② classify 新增 HKO 命名惯例识别（MXZ-单号+正负片后缀→PO_RAW 0.6），非 CONANT 客户原始订单不再被整文件丢弃；③ 品名四类判定的字段提取正则补「材质码」，材质 MR-8→MR-10 改动进报告；改数包 2611388 五项改动全部现形、2611392 补出材质行，28/32 与泛化 25 单逐单零漂移）
+>
+> 2.6.0（全 Python 迁移收口：PowerShell 路线退役——`app/scripts/*.ps1` 与 `run*.ps1/.cmd` 全部移入 `archive/deprecated/scripts/`，交付包不含任何 .ps1 运行依赖；统一入口 `app/router.py` 两路皆 Python——standard 路 `python/standard_audit.py`（standard-audit.ps1 786 行全量移植，与 ps1 双引擎在同样例 Summary 八项/Issues/Matches 逐项一致）、legacy 路 `python/run_audit.py`；Python 3.8+ 零 pip（`python/_vendor/` 随包），无 Excel COM、无 pwsh；全新目录解压 bootstrap --doctor 4/4，28/32 硬门槛 Issues 1/12 逐字节零漂移）
 >
 > 2.5.5（阶段 3 保真度补丁：镜像区位置列补文件名前缀、3.3/3.4 证据文案与 legacy 逐字节对齐、PO/PI 合计来源差异按 legacy 口径出条；28/32 逐字节零漂移，legacy 双门槛 1/12 复跑通过）
 > 2.5.4（全 Python 迁移·阶段 3：三条 legacy 独有光度规则进 Python 线——3.2 PO 极性→镜像侧别（po_polarity：PO 全负=minus 片数应填左臂/全正=plus 填右臂，混合/无矩阵不硬判，实况 HKO PO 是 SPH 负×CYL 正交叉 mixed 不触发）；3.3 光度列符号异常（check_header_gradient 负→0→正梯度校验，默认镜像模板抑制，--strict-power-layout 审计所有表头并记入 manifest）；3.4 小计与明细光度错位（同列小计有值明细空+明细有值小计空，legacy 同文案同位置）。28/32 报告与 legacy 基线逐字节一致（正常数据零误报），构造副本三条规则验收全过，legacy 双门槛零漂移）

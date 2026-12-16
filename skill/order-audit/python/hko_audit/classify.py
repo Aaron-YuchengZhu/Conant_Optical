@@ -138,6 +138,15 @@ def classify_file(path):
     # 避免被后续 PL 规则（plus 含 pl）或 DROP 吞掉。矩阵能否展平由 parse_matrix_po 决定。
     if 'conant' in low and ext in ('.xls', '.xlsx', '.xlsm'):
         return 'PO_RAW', 0.68, '文件名含 CONANT 客户代号（原始订单）'
+    # HKO 命名惯例（2.6.1 BUG-2）：非 CONANT 客户（如朝日）的原始订单是
+    # `MXZ-<线>-<单号> FOR ... minus/plus.xls`，文件名不含 PO/Order/CONANT，
+    # 此前整文件 DROP → 包内 PO 缺失 → 品名判定没有客户PO 锚点（改数测试
+    # 2611388 漏检根因之一）。矩阵能否展平由 parse_matrix_po 决定，本步只解决
+    # 「PO 被整文件丢弃」。
+    if (ext in ('.xls', '.xlsx', '.xlsm')
+            and re.search(r'\b(minus|plus)\b', low)
+            and (low.startswith('mxz-') or re.search(r'\bfor\s+\d', low))):
+        return 'PO_RAW', 0.60, 'HKO 客户订单命名惯例（订单号+正负片后缀）'
     # PL 词边界匹配：避免 "plus"/"minus"（CONANT 镜片正负片后缀）里的 pl 误判为装箱单。
     # 独立 PL / PL-xxx / 中文+PL / PL+空格 才命中，pl 后紧跟字母（plus/plate 等）不算。
     if re.search(r'(?<![a-z])pl(?![a-z])', low) or 'packing' in low:

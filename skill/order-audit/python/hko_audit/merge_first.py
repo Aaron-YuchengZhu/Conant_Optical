@@ -307,6 +307,220 @@ def _check_po_to_merge(po_groups, merge_rows, res, pkg_dir, notes=None, merge_fi
                       % (tag, len(po_groups), qty_list, merge_qty)}
 
 
+def _product_checks(res, mf, rows, iv, files, merges, invoices, mapping_info,
+                    meta, po_groups, rec, strict_power_layout):
+    """正常判定段（namecheck/fivestep 品名 + 同sheet自洽 + 光度矩阵 + 数量五类 +
+    金额/价格勾稽）抽成公共函数：正常配对路径与 fallback（单二维表+单 PI 数量不符）
+    都要跑——fallback 原先整段绕过品名判定且不写 steps，导致改数包 2611388 全绿漏报。
+    rec 传 None 时 fivestep 无精确配对（数量已不等），品名判定靠 namecheck/自洽。
+    返回 step_findings 列表；apply_to_result 由调用方执行。"""
+
+    # ---- 五步业务员核对规则（2.4.4）：①②③ 跨单据技术参数逐级核对 ----
+    # 以前这套顺序只用于报告分组；现在直径/光度/材质/膜层改动会真正影响结论。
+    from . import fivestep
+
+    # ---- 阶段 1（2.5.2）：有对照表时走 legacy 品名判定链 ----
+    # namecheck 是 audit.ps1 品名匹配 + 四类判定的移植；启用时取代
+    # fivestep 品名软判定与同 sheet 自洽（两者口径被其覆盖），避免重复报。
+    nc_result = None
+    if mapping_info and mapping_info.get('available'):
+        try:
+            from . import namecheck as _nc
+            inv_sources = {getattr(iv, 'source', '') for iv in invoices}
+            order_no = (res.order or os.path.basename(mf)).strip()
+            po_candidates = [f for f in files
+                             if f not in merges
+                             and f.lower().endswith(('.xls', '.xlsx'))
+                             and os.path.basename(f) not in inv_sources
+                             and order_no in os.path.basename(f)]
+            po_file = po_candidates[0] if po_candidates else None
+            po_info = _nc.po_product(po_file) if po_file else None
+            sheets_scan = _nc.scan_merge(mf)
+            pi_lines = [{'desc': l.raw_name, 'row': _nc._line_row(l)}
+                        for l in iv.lines]
+            nc_result = _nc.check_order(res.order, po_file, po_info, mf,
+                                         sheets_scan, iv, mapping_info,
+                                         pi_lines=pi_lines)
+            res.name_verdict = nc_result['verdict']
+            meta.setdefault('namecheck', []).append(
+                {'order': res.order, 'verdict': nc_result['verdict']})
+        except Exception as e:
+            nc_result = None
+            meta.setdefault('namecheck_errors', []).append(
+                '%s: %r' % (res.order, e))
+
+    if nc_result:
+        step_findings = []
+        for f in nc_result['findings']:
+            step_findings.append({
+                'step': '', 'step_name': f['step'], 'level': f['status'],
+                'detail': f['detail'], 'should': f.get('should', '—'),
+                'actual': f.get('actual', '—'),
+                'locations': f.get('locations', []),
+            })
+        # 待甄别（弱证据）：无可见需确认行时挂隐藏 steps 条目（只计数不渲染）
+        has_confirm_row = any(f['step'] == '需确认'
+                             for f in nc_result['findings'])
+        if not has_confirm_row and nc_result['pending']:
+            p = nc_result['pending'][0]
+            step_findings.append({
+                'step_name': '需确认', 'level': '需人工复核',
+                'detail': p['text'], 'hidden': True,
+                'locations': p.get('locations', []),
+            })
+            for p in nc_result['pending'][1:]:
+                res.notes.append('【待甄别】%s' % p['text'])
+        for n in nc_result['notes']:
+            res.notes.append(n)
+    else:
+        po_lines = [ln for g in (po_groups or []) for ln in g.lines]
+        step_pairs = fivestep.pairs_from_sources(
+            (rec['exact_pairs'] if rec else []), rows, iv.lines, po_lines=po_lines)
+        step_findings = fivestep.evaluate_pairs(step_pairs)
+    # 二维表品名自洽（2.4.9）：仅在未启用 namecheck 时判定（namecheck 的
+    # 同 sheet 冲突口径已覆盖：C5 与 D5:H5 不一致属「二维表品名」四类判定）。
+    for r in (rows if not nc_result else []):
+        nv = r.get('name_variants') or []
+        if len(nv) > 1:
+            # 直观展示改了什么：抽两段写法的差异片段，写成「旧→新」。
+            # 例：1.499￠70球面模块 / 1.499￠75球面模块 → 「70→75」；
+            #     1.60￠75球面模块 / 1.60￠75球面模块 MR-8 → 「MR-8缺失」。
+            import difflib as _dl
+            base_v, other_v = nv[0], nv[1]
+            sm = _dl.SequenceMatcher(None, other_v, base_v)
+            ops = [o for o in sm.get_opcodes() if o[0] != 'equal']
+            if len(ops) == 1:
+                tag, i1, i2, j1, j2 = ops[0]
+                old_part, new_part = other_v[i1:i2], base_v[j1:j2]
+                # 单字符数字差（如 75→70 被拆成 5→0）向左扩展成完整数字，
+                # 避免显示「5→0」这种看不懂的片段。
+                if (len(old_part.strip()) <= 2 and len(new_part.strip()) <= 2
+                        and old_part.strip().isdigit() and new_part.strip().isdigit()):
+                    while i1 > 0 and other_v[i1 - 1].isdigit(): i1 -= 1
+                    while j1 > 0 and base_v[j1 - 1].isdigit(): j1 -= 1
+                    old_part, new_part = other_v[i1:i2], base_v[j1:j2]
+                if tag in ('delete', 'insert'):
+                    gone = (old_part if tag == 'delete' else new_part).strip()
+                    change = '%s缺失' % gone if gone else ' / '.join(nv[:2])
+                else:
+                    change = '%s→%s' % (old_part.strip(), new_part.strip())
+            else:
+                change = ' / '.join(nv[:2])
+            step_findings.append({
+                'step': '3', 'step_name': fivestep.STEPS['3'],
+                'level': '需人工复核', 'group': '二维表品名自洽',
+                'minority': ['二维表'],
+                'detail': '二维表品名同 sheet 内不一致：%s' % change,
+            })
+    # 光度矩阵核对（2.5.0）：客户 PO 与二维表都带光度矩阵，
+    # 以前只用于数量指纹，没逐格核对，导致列头 -2.00→+2.00 这类
+    # 符号篡改多版检不出。只报符号翻转/同坐标数量差，不硬判。
+    try:
+        from . import power_matrix
+        inv_sources = {getattr(iv, 'source', '') for iv in invoices}
+        # 关键：必须先按订单号锁定同一单的 PO，不能用「第一个能解析的 PO」——
+        # 整包里有几十个 PO，错配会把别的订单光度矩阵套到本单上误报。
+        order_no = (res.order or os.path.basename(mf)).strip()
+        po_candidates = [f for f in files
+                         if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
+                         and os.path.basename(f) not in inv_sources
+                         and order_no in os.path.basename(f)]
+        if not po_candidates:
+            # 文件名没带订单号时退回「名称最相近」的 PO，但仍要求唯一
+            po_candidates = [f for f in files
+                             if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
+                             and os.path.basename(f) not in inv_sources]
+        for pf in po_candidates:
+            pm = power_matrix.parse_po_matrix(pf)
+            if not pm:
+                continue
+            mg = power_matrix.parse_merge_matrix(list(read_sheets(mf).items()))
+            for m in mg:
+                for detail in power_matrix.compare(pm, m):
+                    step_findings.append({
+                        'step': '2', 'step_name': fivestep.STEPS['2'],
+                        'level': '需人工复核', 'group': '光度矩阵',
+                        'minority': ['二维表'], 'detail': detail,
+                    })
+            break  # 一份 PO 矩阵即可，避免多候选重复报
+    except Exception:
+        pass  # 光度矩阵核对是增强项，解析失败不影响主核对
+    # ---- 数量五类判定（2.5.3 阶段 2）：二维表内部小计/标签/明细矩阵 + 双光逐格 vs PO ----
+    # 与品名判定正交，namecheck/fivestep 两条路径都要跑；PO 按订单号圈定（同 legacy 每单 e.POFiles）。
+    try:
+        from . import qtycheck
+        _inv_srcs = {getattr(i, 'source', '') for i in invoices}
+        _order_no = (res.order or os.path.basename(mf)).strip()
+        _po_files_q = [f for f in files
+                       if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
+                       and os.path.basename(f) not in _inv_srcs
+                       and _order_no in os.path.basename(f)]
+        # 跨单据合计口径（legacy L2215）：有 PO 用 PO 数量，否则退回 PI。
+        _po_qty = sum(float(ln.qty or 0) for g in (po_groups or []) for ln in g.lines) \
+            if po_groups else None
+        if not _po_qty and _po_files_q:
+            # 矩阵型 PO 进不了 po_groups：legacy 用 PO 光度矩阵数字格合计当数量
+            try:
+                from . import power_matrix as _pm
+                for _pf in _po_files_q:
+                    _mx = _pm.parse_po_matrix(_pf)
+                    if _mx and _mx.get('cells'):
+                        _po_qty = sum(_mx['cells'].values())
+                        break
+            except Exception:
+                pass
+        _src_qty = _po_qty if _po_qty else (iv.total_qty if iv.total_qty is not None else None)
+        qty_findings, qty_notes = qtycheck.check_order_qty(
+            mf, po_files=_po_files_q, strict=strict_power_layout,
+            source_qty=_src_qty,
+            source_name='PO' if _po_qty else 'PI')
+        step_findings.extend(qty_findings)
+        for _n in qty_notes:
+            res.notes.append('【需确认】' + _n)
+    except Exception as _e:
+        res.notes.append('【数量判定异常】%r' % (_e,))
+
+    # 金额校验（逐行小计 + 票面合计）
+    calc, amount_bad = 0.0, []
+    for ln in iv.lines:
+        if ln.unit_price is not None:
+            expect = round((ln.qty or 0) * ln.unit_price, 2)
+            if ln.amount is not None and abs(expect - ln.amount) > checker.TOL:
+                amount_bad.append('%s: %g×%g=%g，票面 %g' % (
+                    ln.name[:24], ln.qty, ln.unit_price, expect, ln.amount))
+            calc += expect
+        elif ln.amount is not None:
+            calc += ln.amount
+    for _n, _a in iv.adjustments:
+        calc += _a
+    res.calc_amount = round(calc, 2)
+    if iv.total_amount is not None:
+        res.amount_diff = round(res.calc_amount - iv.total_amount, 2)
+
+    # ---- 价格勾稽（2.5.3 阶段 2.2）：总额 vs 行合计+调整（legacy 价格 issue）----
+    # 总额容差 0.02（legacy 同口径）；行容差由上面 amount_bad 按 checker.TOL 把关；
+    # 无 PI（total_amount 缺失）是豁免，不报价格问题。
+    _pi_leaf = os.path.basename(getattr(iv, 'source', '') or '')
+    _pi_loc = ' / '.join([x for x in (_pi_leaf, getattr(iv, 'sheet_name', '') or '') if x])
+    if iv.total_amount is not None and res.amount_diff is not None \
+            and abs(res.amount_diff) > 0.02:
+        step_findings.append({
+            'step_name': fivestep.STEPS['4'], 'level': '不一致',
+            'detail': 'PI发票金额实为「%s」，应为「%s」（原因：数量×单价重算为应开口径）'
+                      % ('%.2f' % iv.total_amount, '%.2f' % res.calc_amount),
+            'should': '%.2f' % res.calc_amount,
+            'actual': '%.2f' % iv.total_amount,
+            'locations': [_pi_loc],
+        })
+    elif amount_bad:
+        step_findings.append({
+            'step_name': fivestep.STEPS['4'], 'level': '需人工复核',
+            'detail': '发票金额差异未能定位；请按数量×单价核对后重跑',
+            'should': '—', 'actual': '—', 'locations': [_pi_loc],
+        })
+    return step_findings, amount_bad
+
+
 def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_groups=None,
                     mapping_info=None, strict_power_layout=False):
     """二维表优先路径（客户 PO 为准 → 核二维表 → 核 PI）。
@@ -319,7 +533,7 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
     返回 (results, meta)；二维表合计与所有 PI 都不符时返回 (None, meta)，
     由 main.py 退回原路径。
     """
-    from . import alignment
+    from . import alignment, fivestep
 
     meta = {'merge_files': [], 'used': False, 'reason': ''}
     merges = find_merge_files(files)
@@ -376,209 +590,10 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
         res.line_checks = check_lines
         res.price_source = 'PI'
 
-        # ---- 五步业务员核对规则（2.4.4）：①②③ 跨单据技术参数逐级核对 ----
-        # 以前这套顺序只用于报告分组；现在直径/光度/材质/膜层改动会真正影响结论。
-        from . import fivestep
-
-        # ---- 阶段 1（2.5.2）：有对照表时走 legacy 品名判定链 ----
-        # namecheck 是 audit.ps1 品名匹配 + 四类判定的移植；启用时取代
-        # fivestep 品名软判定与同 sheet 自洽（两者口径被其覆盖），避免重复报。
-        nc_result = None
-        if mapping_info and mapping_info.get('available'):
-            try:
-                from . import namecheck as _nc
-                inv_sources = {getattr(iv, 'source', '') for iv in invoices}
-                order_no = (res.order or os.path.basename(mf)).strip()
-                po_candidates = [f for f in files
-                                 if f not in merges
-                                 and f.lower().endswith(('.xls', '.xlsx'))
-                                 and os.path.basename(f) not in inv_sources
-                                 and order_no in os.path.basename(f)]
-                po_file = po_candidates[0] if po_candidates else None
-                po_info = _nc.po_product(po_file) if po_file else None
-                sheets_scan = _nc.scan_merge(mf)
-                pi_lines = [{'desc': l.raw_name, 'row': _nc._line_row(l)}
-                            for l in iv.lines]
-                nc_result = _nc.check_order(res.order, po_file, po_info, mf,
-                                             sheets_scan, iv, mapping_info,
-                                             pi_lines=pi_lines)
-                res.name_verdict = nc_result['verdict']
-                meta.setdefault('namecheck', []).append(
-                    {'order': res.order, 'verdict': nc_result['verdict']})
-            except Exception as e:
-                nc_result = None
-                meta.setdefault('namecheck_errors', []).append(
-                    '%s: %r' % (res.order, e))
-
-        if nc_result:
-            step_findings = []
-            for f in nc_result['findings']:
-                step_findings.append({
-                    'step': '', 'step_name': f['step'], 'level': f['status'],
-                    'detail': f['detail'], 'should': f.get('should', '—'),
-                    'actual': f.get('actual', '—'),
-                    'locations': f.get('locations', []),
-                })
-            # 待甄别（弱证据）：无可见需确认行时挂隐藏 steps 条目（只计数不渲染）
-            has_confirm_row = any(f['step'] == '需确认'
-                                 for f in nc_result['findings'])
-            if not has_confirm_row and nc_result['pending']:
-                p = nc_result['pending'][0]
-                step_findings.append({
-                    'step_name': '需确认', 'level': '需人工复核',
-                    'detail': p['text'], 'hidden': True,
-                    'locations': p.get('locations', []),
-                })
-                for p in nc_result['pending'][1:]:
-                    res.notes.append('【待甄别】%s' % p['text'])
-            for n in nc_result['notes']:
-                res.notes.append(n)
-        else:
-            po_lines = [ln for g in (po_groups or []) for ln in g.lines]
-            step_pairs = fivestep.pairs_from_sources(
-                rec['exact_pairs'], rows, iv.lines, po_lines=po_lines)
-            step_findings = fivestep.evaluate_pairs(step_pairs)
-        # 二维表品名自洽（2.4.9）：仅在未启用 namecheck 时判定（namecheck 的
-        # 同 sheet 冲突口径已覆盖：C5 与 D5:H5 不一致属「二维表品名」四类判定）。
-        for r in (rows if not nc_result else []):
-            nv = r.get('name_variants') or []
-            if len(nv) > 1:
-                # 直观展示改了什么：抽两段写法的差异片段，写成「旧→新」。
-                # 例：1.499￠70球面模块 / 1.499￠75球面模块 → 「70→75」；
-                #     1.60￠75球面模块 / 1.60￠75球面模块 MR-8 → 「MR-8缺失」。
-                import difflib as _dl
-                base_v, other_v = nv[0], nv[1]
-                sm = _dl.SequenceMatcher(None, other_v, base_v)
-                ops = [o for o in sm.get_opcodes() if o[0] != 'equal']
-                if len(ops) == 1:
-                    tag, i1, i2, j1, j2 = ops[0]
-                    old_part, new_part = other_v[i1:i2], base_v[j1:j2]
-                    # 单字符数字差（如 75→70 被拆成 5→0）向左扩展成完整数字，
-                    # 避免显示「5→0」这种看不懂的片段。
-                    if (len(old_part.strip()) <= 2 and len(new_part.strip()) <= 2
-                            and old_part.strip().isdigit() and new_part.strip().isdigit()):
-                        while i1 > 0 and other_v[i1 - 1].isdigit(): i1 -= 1
-                        while j1 > 0 and base_v[j1 - 1].isdigit(): j1 -= 1
-                        old_part, new_part = other_v[i1:i2], base_v[j1:j2]
-                    if tag in ('delete', 'insert'):
-                        gone = (old_part if tag == 'delete' else new_part).strip()
-                        change = '%s缺失' % gone if gone else ' / '.join(nv[:2])
-                    else:
-                        change = '%s→%s' % (old_part.strip(), new_part.strip())
-                else:
-                    change = ' / '.join(nv[:2])
-                step_findings.append({
-                    'step': '3', 'step_name': fivestep.STEPS['3'],
-                    'level': '需人工复核', 'group': '二维表品名自洽',
-                    'minority': ['二维表'],
-                    'detail': '二维表品名同 sheet 内不一致：%s' % change,
-                })
-        # 光度矩阵核对（2.5.0）：客户 PO 与二维表都带光度矩阵，
-        # 以前只用于数量指纹，没逐格核对，导致列头 -2.00→+2.00 这类
-        # 符号篡改多版检不出。只报符号翻转/同坐标数量差，不硬判。
-        try:
-            from . import power_matrix
-            inv_sources = {getattr(iv, 'source', '') for iv in invoices}
-            # 关键：必须先按订单号锁定同一单的 PO，不能用「第一个能解析的 PO」——
-            # 整包里有几十个 PO，错配会把别的订单光度矩阵套到本单上误报。
-            order_no = (res.order or os.path.basename(mf)).strip()
-            po_candidates = [f for f in files
-                             if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
-                             and os.path.basename(f) not in inv_sources
-                             and order_no in os.path.basename(f)]
-            if not po_candidates:
-                # 文件名没带订单号时退回「名称最相近」的 PO，但仍要求唯一
-                po_candidates = [f for f in files
-                                 if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
-                                 and os.path.basename(f) not in inv_sources]
-            for pf in po_candidates:
-                pm = power_matrix.parse_po_matrix(pf)
-                if not pm:
-                    continue
-                mg = power_matrix.parse_merge_matrix(list(read_sheets(mf).items()))
-                for m in mg:
-                    for detail in power_matrix.compare(pm, m):
-                        step_findings.append({
-                            'step': '2', 'step_name': fivestep.STEPS['2'],
-                            'level': '需人工复核', 'group': '光度矩阵',
-                            'minority': ['二维表'], 'detail': detail,
-                        })
-                break  # 一份 PO 矩阵即可，避免多候选重复报
-        except Exception:
-            pass  # 光度矩阵核对是增强项，解析失败不影响主核对
-        # ---- 数量五类判定（2.5.3 阶段 2）：二维表内部小计/标签/明细矩阵 + 双光逐格 vs PO ----
-        # 与品名判定正交，namecheck/fivestep 两条路径都要跑；PO 按订单号圈定（同 legacy 每单 e.POFiles）。
-        try:
-            from . import qtycheck
-            _inv_srcs = {getattr(i, 'source', '') for i in invoices}
-            _order_no = (res.order or os.path.basename(mf)).strip()
-            _po_files_q = [f for f in files
-                           if f not in merges and f.lower().endswith(('.xls', '.xlsx'))
-                           and os.path.basename(f) not in _inv_srcs
-                           and _order_no in os.path.basename(f)]
-            # 跨单据合计口径（legacy L2215）：有 PO 用 PO 数量，否则退回 PI。
-            _po_qty = sum(float(ln.qty or 0) for g in (po_groups or []) for ln in g.lines) \
-                if po_groups else None
-            if not _po_qty and _po_files_q:
-                # 矩阵型 PO 进不了 po_groups：legacy 用 PO 光度矩阵数字格合计当数量
-                try:
-                    from . import power_matrix as _pm
-                    for _pf in _po_files_q:
-                        _mx = _pm.parse_po_matrix(_pf)
-                        if _mx and _mx.get('cells'):
-                            _po_qty = sum(_mx['cells'].values())
-                            break
-                except Exception:
-                    pass
-            _src_qty = _po_qty if _po_qty else (iv.total_qty if iv.total_qty is not None else None)
-            qty_findings, qty_notes = qtycheck.check_order_qty(
-                mf, po_files=_po_files_q, strict=strict_power_layout,
-                source_qty=_src_qty,
-                source_name='PO' if _po_qty else 'PI')
-            step_findings.extend(qty_findings)
-            for _n in qty_notes:
-                res.notes.append('【需确认】' + _n)
-        except Exception as _e:
-            res.notes.append('【数量判定异常】%r' % (_e,))
-
-        # 金额校验（逐行小计 + 票面合计）
-        calc, amount_bad = 0.0, []
-        for ln in iv.lines:
-            if ln.unit_price is not None:
-                expect = round((ln.qty or 0) * ln.unit_price, 2)
-                if ln.amount is not None and abs(expect - ln.amount) > checker.TOL:
-                    amount_bad.append('%s: %g×%g=%g，票面 %g' % (
-                        ln.name[:24], ln.qty, ln.unit_price, expect, ln.amount))
-                calc += expect
-            elif ln.amount is not None:
-                calc += ln.amount
-        for _n, _a in iv.adjustments:
-            calc += _a
-        res.calc_amount = round(calc, 2)
-        if iv.total_amount is not None:
-            res.amount_diff = round(res.calc_amount - iv.total_amount, 2)
-
-        # ---- 价格勾稽（2.5.3 阶段 2.2）：总额 vs 行合计+调整（legacy 价格 issue）----
-        # 总额容差 0.02（legacy 同口径）；行容差由上面 amount_bad 按 checker.TOL 把关；
-        # 无 PI（total_amount 缺失）是豁免，不报价格问题。
-        _pi_leaf = os.path.basename(getattr(iv, 'source', '') or '')
-        _pi_loc = ' / '.join([x for x in (_pi_leaf, getattr(iv, 'sheet_name', '') or '') if x])
-        if iv.total_amount is not None and res.amount_diff is not None \
-                and abs(res.amount_diff) > 0.02:
-            step_findings.append({
-                'step_name': fivestep.STEPS['4'], 'level': '不一致',
-                'detail': 'PI发票金额实为「%s」，应为「%s」（原因：数量×单价重算为应开口径）'
-                          % ('%.2f' % iv.total_amount, '%.2f' % res.calc_amount),
-                'should': '%.2f' % res.calc_amount,
-                'actual': '%.2f' % iv.total_amount,
-                'locations': [_pi_loc],
-            })
-        elif amount_bad:
-            step_findings.append({
-                'step_name': fivestep.STEPS['4'], 'level': '需人工复核',
-                'detail': '发票金额差异未能定位；请按数量×单价核对后重跑',
-                'should': '—', 'actual': '—', 'locations': [_pi_loc],
-            })
+        # ---- 公共判定段（namecheck/fivestep/自洽/光度/数量五类/金额勾稽）----
+        step_findings, amount_bad = _product_checks(
+            res, mf, rows, iv, files, merges, invoices, mapping_info,
+            meta, po_groups, rec, strict_power_layout)
 
         step_hard = fivestep.apply_to_result(res, step_findings)
         for f in step_findings:
@@ -682,6 +697,28 @@ def try_merge_first(files, invoices, pkg_dir, root_dir=None, notes=None, po_grou
                                'detail': '二维表合计 %g ≠ PI 总数量 %g' % (mq, iv.total_qty or 0)},
                 'C_PO→PI': {'status': '传递推导（未单独核对）', 'detail': 'A+B 通过即隐含通过'},
             }
+            # BUG-1 修复（2.6.1）：fallback 原先整段绕过品名判定且不写 steps，
+            # 报告层全绿。现在与正常路径共用同一判定段（namecheck/fivestep/
+            # 同sheet自洽/光度矩阵/数量五类/金额勾稽），再补数量硬 finding。
+            from . import fivestep as _fs
+            step_findings, amount_bad = _product_checks(
+                res, mf, rows, iv, files, merges, invoices, mapping_info,
+                meta, po_groups, None, strict_power_layout)
+            step_findings.append({
+                'step_name': _fs.STEPS['4'], 'level': '不一致',
+                'detail': '二维表合计 %g ≠ PI 总数量 %g，差 %g'
+                          % (mq, iv.total_qty or 0, res.qty_diff),
+                'should': '%g' % (iv.total_qty or 0),
+                'actual': '%g' % mq,
+                'locations': [os.path.relpath(mf, pkg_dir),
+                              os.path.relpath(iv.source, pkg_dir)],
+            })
+            _fs.apply_to_result(res, step_findings)
+            for f in step_findings:
+                if not f.get('minority'):
+                    continue
+                res.notes.append('【%s】%s（少数派：%s）' % (
+                    f['step_name'], f['detail'], '、'.join(f['minority']) or '未定位'))
             results.append(res)
             meta['used'] = True
             meta['reason'] = '二维表与 PI 数量合计不符（已出硬判定，未退回 PO↔PI）'
