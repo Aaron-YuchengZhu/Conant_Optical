@@ -727,81 +727,6 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             return None
         return '0.00' if abs(n) < 1e-9 else '%+.2f' % n
 
-    for sname, info in mirror_items:
-        if polarity not in ('minus', 'plus') or info['mirror_center'] <= 0:
-            continue
-        if polarity == 'minus':
-            bad_qty = info['mirror_right_qty']
-            bad_cells = info['mirror_right_cells']
-            bad_sign, good_sign = 1, -1   # 负片错填右区(+SPH)，应填左区(-SPH)
-        else:
-            bad_qty = info['mirror_left_qty']
-            bad_cells = [x for x in (_cell_ref(t) for t in info['mirror_left_cells']) if x]
-            bad_sign, good_sign = -1, 1   # 正片错填左区(-SPH)，应填右区(+SPH)
-        if bad_qty <= 1e-4 or not bad_cells:
-            continue
-        mc = info['mirror_center']
-        pairs = [(c, 2 * mc - c['col']) for c in bad_cells if 2 * mc - c['col'] >= 1]
-        if not pairs:
-            continue
-        shown = pairs[:8]
-        src_desc, dst_desc, pair_desc = [], [], []
-        for c, d in shown:
-            sb = _sph_txt(c['row'], info, bad_sign)
-            cb = _cyl_txt(c['col'], info)
-            sg = _sph_txt(c['row'], info, good_sign)
-            cg = _cyl_txt(d, info)
-            if not (sb and cb and sg and cg):
-                continue
-            src_desc.append('sph=%s cyl=%s' % (sb, cb))
-            dst_desc.append('sph=%s cyl=%s' % (sg, cg))
-            # 箭头 = 正确(应填侧) → 错误(现填侧)
-            pair_desc.append('sph=%s cyl=%s → sph=%s cyl=%s' % (sg, cg, sb, cb))
-        if not pair_desc:
-            continue
-        extra = '（另 %d 格）' % (len(pairs) - len(shown)) if len(pairs) > 8 else ''
-        actual = '数量%s在 %s%s' % (_fmt(bad_qty), '；'.join(src_desc), extra)
-        should = '数量%s在 %s%s' % (_fmt(bad_qty), '；'.join(dst_desc), extra)
-        power_findings.append({
-            'step_name': '光度正负', 'level': '不一致',
-            'detail': '二维表光度区实为「%s」，应为「%s」' % (actual, should),
-            'should': should, 'actual': actual,
-            # 2.6.4：位置 sph/cyl 化（箭头=应填侧→现填侧），不再用 R18:R22 坐标
-            'locations': ['%s / %s / %s' % (
-                merge_leaf, sname, '；'.join(pair_desc))],
-        })
-
-    for w in qty_warnings:
-        notes.append(w)
-
-    # ---- 双光矩阵逐格：二维表每格 vs PO 同格（只比总数会互相抵消） ----
-    po_dv = {}
-    for pf in (po_files or []):
-        dv, _loc = po_dual_cells(pf)
-        for k, v in dv.items():
-            po_dv[k] = po_dv.get(k, 0) + v
-    dv_diffs = []
-    if merge_dv and po_dv:
-        for k in sorted(set(merge_dv) | set(po_dv)):
-            mv = merge_dv.get(k, 0)
-            pv = po_dv.get(k, 0)
-            if abs(mv - pv) < 0.0001:
-                continue
-            b_key, a_key = k.split('|', 1)
-            letter = dv_add_cols.get(a_key, '')
-            row_n = dv_base_rows.get(b_key, '')
-            cell_ref = '%s%s' % (letter, row_n) if letter and row_n else ''
-            dv_diffs.append({'base': b_key, 'add': a_key, 'merge': mv, 'po': pv,
-                             'cell': cell_ref, 'delta': abs(pv - mv)})
-
-    # 跨单据合计：legacy L2215-2264，PO 优先、无 PO 用 PI；与二维表 sheet
-    # 有效数量（SUB 优先）比对。双光逐格已能定位时不再追加合计一条。
-    merge_qty_total = sum(sheet_eff_qtys) if sheet_eff_qtys else None
-    ext_diff = None
-    if (source_qty is not None and merge_qty_total is not None
-            and abs(float(source_qty) - merge_qty_total) > 1e-4):
-        ext_diff = float(source_qty) - merge_qty_total
-
     # ---- 2.6.3 双区矩阵逐格对照：PO(SPH×CYL) vs 二维表，共有坐标数量比对 ----
     po_cell_map, po_markers = {}, []
     for pf in (po_files or []):
@@ -839,8 +764,8 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             cellmap_notes.append('PO 与二维表双区标记不一致（%s）' % '、'.join(
                 m or '无' for m in po_markers))
 
-    # 2.6.4 配对合并：po_only 与 mg_only 两两配对（同数量、SPH 一正一负）
-    # → 一条「光度写反」箭头；配不上对的单独写缺失/多余。
+    # 2.6.5 配对修正：po_only × mg_only 加权全局最优（不再贪心取第一个异号）。
+    # 硬条件=数量相等+SPH 异号；CYL 相同/SPH 绝对值相同各 +2 强证据，微差打破平局。
     def _sph_sign(s):
         try:
             n = float(s)
@@ -848,29 +773,175 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             return 0
         return 1 if n > 1e-9 else (-1 if n < -1e-9 else 0)
 
+    def _num(s):
+        try:
+            return float(str(s).strip())
+        except (TypeError, ValueError):
+            return None
+
+    def _pair_score(p, q):
+        ps, qs, pc, qc = (_num(p['sph']), _num(q['sph']),
+                          _num(p['cyl']), _num(q['cyl']))
+        if None in (ps, qs, pc, qc):
+            return None
+        if (abs(p['qty'] - q['qty']) > 1e-4
+                or _sph_sign(p['sph']) * _sph_sign(q['sph']) >= 0):
+            return None
+        cyl_same = abs(pc - qc) <= 1e-4
+        sph_abs_same = abs(abs(ps) - abs(qs)) <= 1e-4
+        # +1 基础分保证「数量+异号」的降级配对也成立（方案「剩下降级按数量+异号配」）
+        return (1 + (2 if cyl_same else 0) + (2 if sph_abs_same else 0)
+                - abs(ps - qs) * 0.001)
+
     flip_written, rest_missing = [], []
     po_only = [p for p in missing_extra if p['side'] == 'po_only']
-    mg_only = [p for p in missing_extra if p['side'] == 'mg_only']
-    used_mg = set()
-    for p in po_only:
-        match = None
-        for i, q in enumerate(mg_only):
-            if i in used_mg:
-                continue
-            if (abs(p['qty'] - q['qty']) <= 1e-4
-                    and _sph_sign(p['sph']) * _sph_sign(q['sph']) < 0):
-                match = (i, q)
-                break
-        if match:
-            i, q = match
-            used_mg.add(i)
-            flip_written.append(
-                '原单 sph=%s cyl=%s：%s → 二维表 sph=%s cyl=%s：%s（光度写反）'
-                % (p['sph'], p['cyl'], _fmt(p['qty']),
-                   q['sph'], q['cyl'], _fmt(q['qty'])))
+    mg_only = [q for q in missing_extra if q['side'] == 'mg_only']
+    n_po, n_mg = len(po_only), len(mg_only)
+    scores = [[_pair_score(p, q) for q in mg_only] for p in po_only]
+    best_pairs = []  # [(po_idx, mg_idx)]
+    if n_po and n_mg:
+        if n_po <= 20 and n_mg <= 20:
+            # bitmask DP 全局最大权匹配：dp(i,mask) = 前 i 个 po、已用 mg 掩码的最优
+            from functools import lru_cache
+
+            @lru_cache(maxsize=None)
+            def _match(i, mask):
+                if i >= n_po:
+                    return (0.0, ())
+                best = _match(i + 1, mask)   # 跳过该 po
+                for j in range(n_mg):
+                    if mask & (1 << j):
+                        continue
+                    sc = scores[i][j]
+                    if sc is None:
+                        continue
+                    sub, path = _match(i + 1, mask | (1 << j))
+                    if sc + sub > best[0]:
+                        best = (sc + sub, ((j, i),) + path)
+                return best
+
+            _, _path = _match(0, 0)
+            best_pairs = [(i, j) for j, i in _path]
         else:
-            rest_missing.append(p)
-    rest_missing += [q for i, q in enumerate(mg_only) if i not in used_mg]
+            # 超大集合降级：每个 po 取当前最高分候选（保底不崩）
+            used = set()
+            for i in range(n_po):
+                cand = [(scores[i][j], j) for j in range(n_mg)
+                        if j not in used and scores[i][j] is not None]
+                if cand:
+                    j = max(cand)[1]
+                    used.add(j)
+                    best_pairs.append((i, j))
+    used_po = set(i for i, _j in best_pairs)
+    used_mg = set(j for _i, j in best_pairs)
+    for i, j in best_pairs:
+        p, q = po_only[i], mg_only[j]
+        flip_written.append(
+            '原单 sph=%s cyl=%s：%s → 二维表 sph=%s cyl=%s：%s（光度写反）'
+            % (p['sph'], p['cyl'], _fmt(p['qty']),
+               q['sph'], q['cyl'], _fmt(q['qty'])))
+    rest_missing = [p for i, p in enumerate(po_only) if i not in used_po]
+    rest_missing += [q for j, q in enumerate(mg_only) if j not in used_mg]
+
+    for sname, info in mirror_items:
+        if polarity not in ('minus', 'plus') or info['mirror_center'] <= 0:
+            continue
+        if polarity == 'minus':
+            bad_qty = info['mirror_right_qty']
+            bad_cells = info['mirror_right_cells']
+            bad_sign, good_sign = 1, -1   # 负片错填右区(+SPH)，应填左区(-SPH)
+        else:
+            bad_qty = info['mirror_left_qty']
+            bad_cells = [x for x in (_cell_ref(t) for t in info['mirror_left_cells']) if x]
+            bad_sign, good_sign = -1, 1   # 正片错填左区(-SPH)，应填右区(+SPH)
+        if bad_qty <= 1e-4 or not bad_cells:
+            continue
+        mc = info['mirror_center']
+        qty_cols = info['qty_cols']
+        if not qty_cols:
+            continue
+        # 2.6.5 修正 2：几何镜像列必须在有效 CYL 列内，否则拼出假格（如 -6.00）
+        pairs = [(c, d) for c in bad_cells for d in [2 * mc - c['col']]
+                 if 1 <= d <= max(qty_cols) and d in qty_cols]
+        if not pairs:
+            continue
+        # 修正 2.3：配对行已覆盖的写反格，镜像行不重复逐格列（配对信息更全）
+        paired = set()
+        for _line in flip_written:
+            _m = re.match(r'原单 sph=(\S+) cyl=(\S+)：.*二维表 sph=(\S+) cyl=(\S+)：', _line)
+            if _m:
+                paired.add(_m.groups())
+        shown = pairs[:8]
+        src_desc, dst_desc, pair_desc = [], [], []
+        for c, d in shown:
+            sb = _sph_txt(c['row'], info, bad_sign)
+            cb = _cyl_txt(c['col'], info)
+            sg = _sph_txt(c['row'], info, good_sign)
+            cg = _cyl_txt(d, info)
+            if not (sb and cb and sg and cg):
+                continue
+            # 目标格必须在 PO / 二维表 cell_map 里真实存在，否则跳过（写反交给配对行）
+            if ((sg, cg) not in po_cell_map and (sg, cg) not in merge_cell_map):
+                continue
+            if (sg, cg, sb, cb) in paired:
+                continue
+            src_desc.append('sph=%s cyl=%s' % (sb, cb))
+            dst_desc.append('sph=%s cyl=%s' % (sg, cg))
+            # 箭头 = 正确(应填侧) → 错误(现填侧)
+            pair_desc.append('sph=%s cyl=%s → sph=%s cyl=%s' % (sg, cg, sb, cb))
+        if pair_desc:
+            extra = '（另 %d 格）' % (len(pairs) - len(shown)) if len(pairs) > 8 else ''
+            actual = '数量%s在 %s%s' % (_fmt(bad_qty), '；'.join(src_desc), extra)
+            should = '数量%s在 %s%s' % (_fmt(bad_qty), '；'.join(dst_desc), extra)
+            power_findings.append({
+                'step_name': '光度正负', 'level': '不一致',
+                'detail': '二维表光度区实为「%s」，应为「%s」' % (actual, should),
+                'should': should, 'actual': actual,
+                # 2.6.4：位置 sph/cyl 化（箭头=应填侧→现填侧），不再用 R18:R22 坐标
+                'locations': ['%s / %s / %s' % (
+                    merge_leaf, sname, '；'.join(pair_desc))],
+            })
+        else:
+            # 修正 3：无有效逐格（全被去重/假格过滤）→ 只报概述，避免与配对明细数字打架
+            side = '右侧' if bad_sign > 0 else '左侧'
+            power_findings.append({
+                'step_name': '光度正负', 'level': '不一致',
+                'detail': '二维表光度区有 %s 片错填在%s；请按写反明细核对' % (
+                    _fmt(bad_qty), side),
+                'should': '—', 'actual': '—',
+                'locations': ['%s / %s' % (merge_leaf, sname)],
+            })
+
+    for w in qty_warnings:
+        notes.append(w)
+
+    # ---- 双光矩阵逐格：二维表每格 vs PO 同格（只比总数会互相抵消） ----
+    po_dv = {}
+    for pf in (po_files or []):
+        dv, _loc = po_dual_cells(pf)
+        for k, v in dv.items():
+            po_dv[k] = po_dv.get(k, 0) + v
+    dv_diffs = []
+    if merge_dv and po_dv:
+        for k in sorted(set(merge_dv) | set(po_dv)):
+            mv = merge_dv.get(k, 0)
+            pv = po_dv.get(k, 0)
+            if abs(mv - pv) < 0.0001:
+                continue
+            b_key, a_key = k.split('|', 1)
+            letter = dv_add_cols.get(a_key, '')
+            row_n = dv_base_rows.get(b_key, '')
+            cell_ref = '%s%s' % (letter, row_n) if letter and row_n else ''
+            dv_diffs.append({'base': b_key, 'add': a_key, 'merge': mv, 'po': pv,
+                             'cell': cell_ref, 'delta': abs(pv - mv)})
+
+    # 跨单据合计：legacy L2215-2264，PO 优先、无 PO 用 PI；与二维表 sheet
+    # 有效数量（SUB 优先）比对。双光逐格已能定位时不再追加合计一条。
+    merge_qty_total = sum(sheet_eff_qtys) if sheet_eff_qtys else None
+    ext_diff = None
+    if (source_qty is not None and merge_qty_total is not None
+            and abs(float(source_qty) - merge_qty_total) > 1e-4):
+        ext_diff = float(source_qty) - merge_qty_total
 
     def _arrowize(items):
         """差异明细格标签 → 箭头报位（2.6.4：位置一律 sph/cyl，无列字母）。"""
