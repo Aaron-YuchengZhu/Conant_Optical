@@ -139,9 +139,40 @@ def _short_loc(locations):
     if not loc or loc.strip() == '/':
         return ''
     out = []
+    last_doc = None  # 连续 sph/cyl 段（无文件名前缀）继承上一段单据类型
     for p in loc.split('；'):
         p = p.strip()
         if not p:
+            continue
+        # 2.6.4：sph/cyl 类位置串激进简化——业务确认「问题文件名」列只留
+        # 单据类型，表格名/品名/格坐标全部丢弃，sph/cyl 箭头信息保留。
+        p_chk = re.sub(r'^差异明细格\s*', '', p)
+        if 'sph=' in p_chk:
+            p = p_chk
+            head = p.split(' / ', 1)[0]
+            if '合并二维表' in head:
+                doc = '合并二维表'
+            elif '对照表' in head:
+                doc = '对照表'
+            elif 'PI' in head:
+                doc = 'PI发票'
+            elif head.startswith('sph='):
+                doc = last_doc or '合并二维表'
+            else:
+                doc = 'PO'
+            last_doc = doc
+            rest = p[len(head):] if len(p) > len(head) else p
+            # 从第一个 sph= 起保留（去掉格坐标前缀，如 E9：/J18：/J7(SPH../CYL..)=）
+            if 'sph=' in rest:
+                info_part = rest[rest.index('sph='):]
+                info_part = re.sub(r'^[A-Z]{1,2}\d+(?:\(SPH[^)]*/CYL[^)]*\))?[:：=]',
+                                   '', info_part)
+                if info_part:
+                    out.append('%s / %s' % (doc, info_part))
+                else:
+                    out.append(doc)
+            else:
+                out.append(doc)
             continue
         p = re.sub(r'对照表《[^》]*》', '对照表', p)
         p = re.sub(r'PI-MXZ-[A-Z]{1,4}-\d{6,7}\.xlsx', 'PI发票', p)

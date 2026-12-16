@@ -703,42 +703,72 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             n = n * 26 + (ord(ch) - 64)
         return {'col': n, 'row': m.group(2)}
 
+    def _sph_txt(row, info, sign):
+        """行头 SPH 原文 → 带符号两位小数（2.6.4 sph/cyl 报位）。"""
+        try:
+            ri = int(row)
+        except (TypeError, ValueError):
+            return None
+        raw = str(info['row_labels'].get(ri, '') or '').strip()
+        try:
+            n = abs(float(raw))
+        except (TypeError, ValueError):
+            return None
+        if n < 1e-9:
+            return '0.00'
+        return '%+.2f' % (sign * n)
+
+    def _cyl_txt(col, info):
+        """列头 CYL 原文 → 归一化两位小数。"""
+        raw = str(info['hdr_label'].get(col, '') or '').strip()
+        try:
+            n = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return '0.00' if abs(n) < 1e-9 else '%+.2f' % n
+
     for sname, info in mirror_items:
         if polarity not in ('minus', 'plus') or info['mirror_center'] <= 0:
             continue
         if polarity == 'minus':
             bad_qty = info['mirror_right_qty']
             bad_cells = info['mirror_right_cells']
-            side = '右侧镜像区（负片应填左侧）'
+            bad_sign, good_sign = 1, -1   # 负片错填右区(+SPH)，应填左区(-SPH)
         else:
             bad_qty = info['mirror_left_qty']
             bad_cells = [x for x in (_cell_ref(t) for t in info['mirror_left_cells']) if x]
-            side = '左侧镜像区（正片应填右侧）'
+            bad_sign, good_sign = -1, 1   # 正片错填左区(-SPH)，应填右区(+SPH)
         if bad_qty <= 1e-4 or not bad_cells:
             continue
         mc = info['mirror_center']
         pairs = [(c, 2 * mc - c['col']) for c in bad_cells if 2 * mc - c['col'] >= 1]
         if not pairs:
             continue
-        srcs = ['%s%s' % (_col_letter(c['col']), c['row']) for c, _d in pairs]
-        dsts = ['%s%s' % (_col_letter(d), c['row']) for c, d in pairs]
-        rows = [c['row'] for c, _d in pairs]
-        multi = len(set(rows)) > 1
-        src_letter = re.match(r'([A-Z]+)', srcs[0]).group(1)
-        dst_letter = re.match(r'([A-Z]+)', dsts[0]).group(1)
-        src_rng = ('%s%s:%s%s' % (src_letter, rows[0], src_letter, rows[-1])
-                   if multi else srcs[0])
-        dst_rng = ('%s%s:%s%s' % (dst_letter, rows[0], dst_letter, rows[-1])
-                   if multi else dsts[0])
-        actual = '数量%s在%s' % (_fmt(bad_qty), src_rng)
-        should = '数量%s在%s' % (_fmt(bad_qty), dst_rng)
+        shown = pairs[:8]
+        src_desc, dst_desc, pair_desc = [], [], []
+        for c, d in shown:
+            sb = _sph_txt(c['row'], info, bad_sign)
+            cb = _cyl_txt(c['col'], info)
+            sg = _sph_txt(c['row'], info, good_sign)
+            cg = _cyl_txt(d, info)
+            if not (sb and cb and sg and cg):
+                continue
+            src_desc.append('sph=%s cyl=%s' % (sb, cb))
+            dst_desc.append('sph=%s cyl=%s' % (sg, cg))
+            # 箭头 = 正确(应填侧) → 错误(现填侧)
+            pair_desc.append('sph=%s cyl=%s → sph=%s cyl=%s' % (sg, cg, sb, cb))
+        if not pair_desc:
+            continue
+        extra = '（另 %d 格）' % (len(pairs) - len(shown)) if len(pairs) > 8 else ''
+        actual = '数量%s在 %s%s' % (_fmt(bad_qty), '；'.join(src_desc), extra)
+        should = '数量%s在 %s%s' % (_fmt(bad_qty), '；'.join(dst_desc), extra)
         power_findings.append({
             'step_name': '光度正负', 'level': '不一致',
             'detail': '二维表光度区实为「%s」，应为「%s」' % (actual, should),
             'should': should, 'actual': actual,
-            # legacy audit.ps1 L2420：Location = 文件名 / sheet / src → dst
-            'locations': ['%s / %s / %s → %s' % (
-                merge_leaf, sname, src_rng, dst_rng)],
+            # 2.6.4：位置 sph/cyl 化（箭头=应填侧→现填侧），不再用 R18:R22 坐标
+            'locations': ['%s / %s / %s' % (
+                merge_leaf, sname, '；'.join(pair_desc))],
         })
 
     for w in qty_warnings:
@@ -784,6 +814,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             for k, v in pm['cells'].items():
                 po_cell_map[k] = po_cell_map.get(k, 0.0) + v
     arrow_diffs = []   # {'sph','cyl','po','mg','cell'}
+    missing_extra = []  # {'sph','cyl','qty','side'}：po_only / mg_only（2.6.4）
     cellmap_notes = []
     if merge_cell_map and po_cell_map:
         for k in sorted(set(merge_cell_map) | set(po_cell_map)):
@@ -797,28 +828,60 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
                 arrow_diffs.append({'sph': k[0], 'cyl': k[1], 'po': pv,
                                     'mg': mv, 'cell': mvs[0][0]})
             elif mv > 0 and pv <= 1e-4:
-                # PO 矩阵无此坐标（或为 0）：弱证据，不硬判（防误伤分单/镜像）
-                cellmap_notes.append('二维表有 sph=%s cyl=%s=%s、原单矩阵无' % (
-                    k[0], k[1], _fmt(mv)))
+                # PO 矩阵无此坐标（或为 0）：2.6.4 起显性进报告（光度正负）
+                missing_extra.append({'sph': k[0], 'cyl': k[1], 'qty': mv,
+                                      'side': 'mg_only'})
             elif not mvs and pv > 0:
-                cellmap_notes.append('PO 有 sph=%s cyl=%s=%s、二维表无' % (
-                    k[0], k[1], _fmt(pv)))
+                missing_extra.append({'sph': k[0], 'cyl': k[1], 'qty': pv,
+                                      'side': 'po_only'})
         if (po_markers and len([m for m in po_markers if m])
                 and any(m and m != po_markers[0] for m in po_markers)):
             cellmap_notes.append('PO 与二维表双区标记不一致（%s）' % '、'.join(
                 m or '无' for m in po_markers))
 
+    # 2.6.4 配对合并：po_only 与 mg_only 两两配对（同数量、SPH 一正一负）
+    # → 一条「光度写反」箭头；配不上对的单独写缺失/多余。
+    def _sph_sign(s):
+        try:
+            n = float(s)
+        except (TypeError, ValueError):
+            return 0
+        return 1 if n > 1e-9 else (-1 if n < -1e-9 else 0)
+
+    flip_written, rest_missing = [], []
+    po_only = [p for p in missing_extra if p['side'] == 'po_only']
+    mg_only = [p for p in missing_extra if p['side'] == 'mg_only']
+    used_mg = set()
+    for p in po_only:
+        match = None
+        for i, q in enumerate(mg_only):
+            if i in used_mg:
+                continue
+            if (abs(p['qty'] - q['qty']) <= 1e-4
+                    and _sph_sign(p['sph']) * _sph_sign(q['sph']) < 0):
+                match = (i, q)
+                break
+        if match:
+            i, q = match
+            used_mg.add(i)
+            flip_written.append(
+                '原单 sph=%s cyl=%s：%s → 二维表 sph=%s cyl=%s：%s（光度写反）'
+                % (p['sph'], p['cyl'], _fmt(p['qty']),
+                   q['sph'], q['cyl'], _fmt(q['qty'])))
+        else:
+            rest_missing.append(p)
+    rest_missing += [q for i, q in enumerate(mg_only) if i not in used_mg]
+
     def _arrowize(items):
-        """差异明细格标签 → 箭头报位（PO 有坐标且数量不等才出箭头）。"""
+        """差异明细格标签 → 箭头报位（2.6.4：位置一律 sph/cyl，无列字母）。"""
         outs = []
         for it in items:
-            cell, sk, ck, mg = it[0], it[1], it[2], it[3]
+            sk, ck, mg = it[1], it[2], it[3]
             pv = po_cell_map.get((sk, ck))
             if pv is not None and abs(pv - mg) > 1e-4:
-                outs.append('%s：sph=%s cyl=%s：%s→%s' % (
-                    cell, sk, ck, _fmt(pv), _fmt(mg)))
+                outs.append('sph=%s cyl=%s：%s→%s' % (sk, ck, _fmt(pv), _fmt(mg)))
             else:
-                outs.append('%s(SPH%s/CYL%s)=%s' % (cell, sk, ck, _fmt(mg)))
+                outs.append('sph=%s cyl=%s：%s' % (sk, ck, _fmt(mg)))
         return outs
 
     # ---- 2b 方向判定（2.6.2）：内部小计/明细不一致时，用第三方合计裁定谁被改。
@@ -965,11 +1028,12 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
 
     # ---- 2.6.3 逐格箭头 finding：PO 矩阵 vs 二维表共有坐标数量不等 ----
     # 问题列短句 + 位置列箭头（sph=X cyl=Y：应为→实为），≤8 格超出计数。
+    # 2.6.4：位置一律 sph/cyl，去掉格坐标前缀（E9：/J18：）。
     if arrow_diffs:
         arrow_sorted = sorted(arrow_diffs,
                               key=lambda d: -abs(d['po'] - d['mg']))
-        loc_parts = ['%s：sph=%s cyl=%s：%s→%s（原单%s，二维表%s）' % (
-            d['cell'], d['sph'], d['cyl'], _fmt(d['po']), _fmt(d['mg']),
+        loc_parts = ['sph=%s cyl=%s：%s→%s（原单%s，二维表%s）' % (
+            d['sph'], d['cyl'], _fmt(d['po']), _fmt(d['mg']),
             _fmt(d['po']), _fmt(d['mg'])) for d in arrow_sorted[:8]]
         if len(arrow_sorted) > 8:
             loc_parts.append('另 %d 格见证据页' % (len(arrow_sorted) - 8))
@@ -980,6 +1044,28 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             'locations': ['%s / %s' % (merge_leaf, '；'.join(loc_parts))],
         }
         findings.append(arrow_finding)
+
+    # ---- 2.6.4 双向缺失/多余显性化：po_only / mg_only / 光度写反配对 ----
+    if missing_extra:
+        lines = []
+        lines += flip_written
+        for p in sorted(rest_missing, key=lambda x: -x['qty'])[:16]:
+            if p['side'] == 'po_only':
+                lines.append('原单 sph=%s cyl=%s：%s、二维表缺（%s→空）'
+                             % (p['sph'], p['cyl'], _fmt(p['qty']), _fmt(p['qty'])))
+            else:
+                lines.append('二维表 sph=%s cyl=%s：%s、原单无（空→%s）'
+                             % (p['sph'], p['cyl'], _fmt(p['qty']), _fmt(p['qty'])))
+        n_rest = len(rest_missing)
+        if n_rest > 16:
+            lines.append('另 %d 处见证据页' % (n_rest - 16))
+        findings.append({
+            'step_name': '光度正负', 'level': '不一致',
+            'detail': '光度矩阵有缺失/多余格；请按上方位置核对后重跑',
+            'should': '—', 'actual': '—',
+            'locations': ['%s / %s' % (merge_leaf, ln) for ln in lines
+                          if ln],
+        })
     for w in cellmap_notes:
         notes.append(w)
     return power_findings + findings, notes
