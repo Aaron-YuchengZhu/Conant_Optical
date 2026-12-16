@@ -127,11 +127,13 @@ def _split_problem(detail):
 
 
 def _short_loc(locations):
-    """ShortLoc 移植（build-report.ps1 同口径）：位置串缩写去冗余。
+    """位置串缩写（2.6.4 全局应用）：每段只留单据类型，表格名/品名/格坐标丢弃。
 
-    规则：整块文件名（含订单号）先缩写再清残留订单号；工作表「→sheet「；
-    「→」与「/」统一为「 / 」；相邻重复段去重；超 26 字符段截 24+「…」；
-    各位置段以「；」分隔进、以换行出。
+    用户 2026-12-16 确认全局应用（含 28/32 基线报告——位置列文本变化属
+    「报告展示变化、判定不变」，JSON locations 不动）。单据类型判定：
+    对照表 / PI发票 / 合并二维表 / PO；sph/cyl 段保留箭头信息
+    （`合并二维表 / sph=X cyl=Y：…`）；无法识别单据类型的段走 legacy
+    缩写管道兜底（U8 总表/备注文件等，保守不丢信息）。
     """
     if not locations:
         return ''
@@ -144,29 +146,27 @@ def _short_loc(locations):
         p = p.strip()
         if not p:
             continue
-        # 2.6.4：sph/cyl 类位置串激进简化——业务确认「问题文件名」列只留
-        # 单据类型，表格名/品名/格坐标全部丢弃，sph/cyl 箭头信息保留。
         p_chk = re.sub(r'^差异明细格\s*', '', p)
-        if 'sph=' in p_chk:
-            p = p_chk
-            head = p.split(' / ', 1)[0]
-            if '合并二维表' in head:
-                doc = '合并二维表'
-            elif '对照表' in head:
-                doc = '对照表'
-            elif 'PI' in head:
-                doc = 'PI发票'
-            elif head.startswith('sph='):
-                doc = last_doc or '合并二维表'
-            else:
-                doc = 'PO'
+        doc = None
+        if '对照表' in p_chk:
+            doc = '对照表'
+        elif re.search(r'PI[-发]', p_chk):
+            doc = 'PI发票'
+        elif ('合并二维表' in p_chk
+              or re.search(r'列（光度|小计格|明细 [A-Z]+\d|合计：来源', p_chk)):
+            doc = '合并二维表'
+        elif ('.xls' in p_chk or '.xlsx' in p_chk or '.pdf' in p_chk
+              or '.htm' in p_chk or re.search(r'\bPO\b', p_chk)):
+            doc = 'PO'
+        elif p_chk.startswith('sph='):
+            doc = last_doc or '合并二维表'
+        if doc:
             last_doc = doc
-            rest = p[len(head):] if len(p) > len(head) else p
-            # 从第一个 sph= 起保留（去掉格坐标前缀，如 E9：/J18：/J7(SPH../CYL..)=）
-            if 'sph=' in rest:
-                info_part = rest[rest.index('sph='):]
-                info_part = re.sub(r'^[A-Z]{1,2}\d+(?:\(SPH[^)]*/CYL[^)]*\))?[:：=]',
-                                   '', info_part)
+            if 'sph=' in p_chk:
+                info_part = p_chk[p_chk.index('sph='):]
+                info_part = re.sub(
+                    r'^[A-Z]{1,2}\d+(?:\(SPH[^)]*/CYL[^)]*\))?[:：=]', '',
+                    info_part)
                 if info_part:
                     out.append('%s / %s' % (doc, info_part))
                 else:
@@ -174,6 +174,8 @@ def _short_loc(locations):
             else:
                 out.append(doc)
             continue
+        # 兜底：识别不了单据类型的段（U8 总表/备注文件等）走 legacy 缩写管道
+        p = p_chk
         p = re.sub(r'对照表《[^》]*》', '对照表', p)
         p = re.sub(r'PI-MXZ-[A-Z]{1,4}-\d{6,7}\.xlsx', 'PI发票', p)
         p = re.sub(r'MXZ-[A-Z]{1,4}-\d{6,7}\s*FOR\s+[^/；]*?-CONANT'
