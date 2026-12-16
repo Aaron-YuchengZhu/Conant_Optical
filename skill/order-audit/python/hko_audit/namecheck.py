@@ -695,7 +695,7 @@ def check_order(order, po_file, po_info, merge_file, sheets, iv, mapping,
         if merge_tamper:
             findings.append(_mk_issue(
                 step='二维表填位', status='需人工复核',
-                detail='二维表同一 sheet 内品名互相冲突：%s；请核对后重跑'
+                detail='二维表同一 sheet 内品名互相冲突：%s；需人工复核后重测；复核位置见问题文件名处'
                         % '；'.join(c['conflict']['text'] for c in sheet_conflicts),
                 should='—', actual=sheet_conflicts[0]['conflict']['first_value'],
                 locations=[pi_loc1] + ['%s / %s / %s' % (merge_leaf, c['sheet'],
@@ -916,20 +916,20 @@ def check_order(order, po_file, po_info, merge_file, sheets, iv, mapping,
             mat = '/'.join(lost_mats)
             findings.append(_mk_issue(
                 step='需确认', status='需人工复核',
-                detail='对照表未写材质码 %s；请补录后重跑' % mat,
+                detail='对照表未写材质码 %s；需人工复核后重测；复核位置见问题文件名处' % mat,
                 should=mat, actual='空', locations=base_loc,
                 note=name_note))
         elif r1:
             expected = po_product_name or mg_name
             findings.append(_mk_issue(
                 step='需确认', status='需人工复核',
-                detail='对照表品名与客户PO/二维表不一致；请补录或确认后重跑',
+                detail='对照表品名与客户PO/二维表不一致；需人工复核后重测；复核位置见问题文件名处',
                 should=expected, actual=company_by_po or '', locations=base_loc,
                 note=name_note))
         else:
             findings.append(_mk_issue(
                 step='需确认', status='需人工复核',
-                detail='品名四方不一致；请核对对照表后重跑',
+                detail='品名四方不一致；需人工复核后重测；复核位置见问题文件名处',
                 should='—', actual='—', locations=base_loc, note=name_note))
     elif merge_tamper:
         # 差异字段：mergeBad 签名 diff 或同 sheet 冲突
@@ -980,20 +980,23 @@ def check_order(order, po_file, po_info, merge_file, sheets, iv, mapping,
                         continue
                 elif '/' in old_v:
                     old_v = old_v + '（对照表为系列口径，需人工确认本单直径）'
-            texts.append('二维表品名%s实为「%s」，应为「%s」' % (f, new_v, old_v))
+            # 2.6.6：品名箭头统一「字段：应为 → 实为」（应前实后）
+            texts.append('%s：%s → %s' % (f, old_v, new_v))
             shoulds.append(old_v)
             actuals.append(new_v)
         if texts:
             step = '直径归类' if any(f[0] == '直径' for f in fields) else '二维表填位'
             findings.append(_mk_issue(
                 step=step, status='不一致',
-                detail='；'.join(texts), should='；'.join(shoulds),
+                detail='\n'.join(texts), should='；'.join(shoulds),
                 actual='；'.join(actuals), locations=base_loc,
+                kind='product', area='合并二维表品名处',
+                fields=[f[0] for f in fields],
                 note=(name_note + ('；同 sheet 内不一致：%s' % conflict_text
                                    if conflict_text else ''))))
         else:
             expected = company_by_po or po_product_name or '—'
-            detail = '二维表品名与对照表/客户PO不一致；请核对后重跑'
+            detail = '二维表品名与对照表/客户PO不一致；需人工复核后重测；复核位置见问题文件名处'
             if conflict_text:
                 detail += '（同 sheet 内不一致：%s）' % conflict_text
             findings.append(_mk_issue(
@@ -1003,7 +1006,7 @@ def check_order(order, po_file, po_info, merge_file, sheets, iv, mapping,
     elif name_verdict == '未核对':
         findings.append(_mk_issue(
             step='需确认', status='需人工复核',
-            detail='缺品名对照表，品名未核；请补对照表后重跑',
+            detail='缺品名对照表，品名未核；需人工复核后重测；复核位置见问题文件名处',
             should='—', actual='无可用对照表',
             locations=['对照表《%s》' % mapping_leaf] if mapping_leaf else [],
             note=mapping_note))
@@ -1013,26 +1016,26 @@ def check_order(order, po_file, po_info, merge_file, sheets, iv, mapping,
                 (missing[0]['desc'] if missing else '')
             findings.append(_mk_issue(
                 step='需确认', status='需人工复核',
-                detail='品名「%s」未收录；请补录对照表或确认产品身份' % expected,
+                detail='品名「%s」未收录；需人工复核后重测；复核位置见问题文件名处' % expected,
                 should='—', actual=expected, locations=[po_loc or pi_loc1],
                 note=name_note))
         elif name_verdict == '不一致':
             findings.append(_mk_issue(
                 step='需确认', status='需人工复核',
-                detail='发票品名与对照表不一致；请确认后重跑',
+                detail='发票品名与对照表不一致；需人工复核后重测；复核位置见问题文件名处',
                 should='—', actual=company_by_pi or '', locations=[pi_loc1],
                 note=name_note))
         elif fuzzy:
             # 近似匹配：PI 品名 vs 对照表近似行
             findings.append(_mk_issue(
                 step='需确认', status='需人工复核',
-                detail='PI品名与对照表近似；请确认是否同一产品',
+                detail='PI品名与对照表近似；需人工复核后重测；复核位置见问题文件名处',
                 should=fuzzy[0]['map']['invoice'], actual=fuzzy[0]['desc'],
                 locations=[fuzzy[0]['loc']], note=name_note))
         if not findings and name_note:
             findings.append(_mk_issue(
                 step='需确认', status='需人工复核',
-                detail='发现待确认信息；请按问题位置核对后重跑',
+                detail='发现待确认信息；需人工复核后重测；复核位置见问题文件名处',
                 should='—', actual='—', locations=[pi_loc1], note=name_note))
 
     # ---- 待甄别（弱证据，不计异常，L2380–2388）----
@@ -1050,10 +1053,12 @@ def check_order(order, po_file, po_info, merge_file, sheets, iv, mapping,
 
 
 def _mk_issue(step, status, detail, should='—', actual='—', locations=None,
-              note=''):
-    return {'step': step, 'status': status, 'detail': detail,
-            'should': should, 'actual': actual,
-            'locations': locations or [], 'note': note}
+              note='', **extra):
+    d = {'step': step, 'status': status, 'detail': detail,
+         'should': should, 'actual': actual,
+         'locations': locations or [], 'note': note}
+    d.update(extra)  # 2.6.6：kind/area/fields 供报告箭头化与区域化
+    return d
 
 
 def _line_row(line):

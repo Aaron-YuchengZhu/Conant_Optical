@@ -197,7 +197,7 @@ def _apply_global_rules(pkg_dir, out_dir, root_dir, results, manifest,
         for g in dup_meta:
             _attach_soft(
                 _order_result(results, g['order']),
-                '同一订单有多张发票（%s）；请确认使用哪张后重跑'
+                '同一订单有多张发票（%s）；需人工复核后重测；复核位置见问题文件名处'
                 % '、'.join(g['files']),
                 note='【单据重复】同一订单有多张发票：%s' % '、'.join(g['files']))
 
@@ -234,10 +234,10 @@ def _apply_global_rules(pkg_dir, out_dir, root_dir, results, manifest,
         for f in findings:
             res = _order_result(results, f['order'])
             if f['summary'] == '文件内容被修改':
-                detail = '「%s」内容已变化（%s → %s）；请确认改动是否预期后重跑' % (
+                detail = '「%s」内容已变化（%s → %s）；需人工复核后重测；复核位置见问题文件名处' % (
                     f['file'], f.get('old8', ''), f.get('new8', ''))
             else:
-                detail = '「%s」已被删除；请确认文件被移走/改名是否预期后重跑' % f['file']
+                detail = '「%s」已被删除；需人工复核后重测；复核位置见问题文件名处' % f['file']
             _attach_soft(res, detail, note='【文件变动】%s' % f['detail'])
     manifest['baseline'] = base_meta
 
@@ -262,7 +262,7 @@ def _apply_global_rules(pkg_dir, out_dir, root_dir, results, manifest,
             manifest.setdefault('mapping_baseline', map_meta)
             _attach_soft(
                 _order_result(results, '（全局）'),
-                '对照表已改动，本次品名映射结论可能失效（%s → %s）；请确认后重跑'
+                '对照表已改动，本次品名映射结论可能失效（%s → %s）；需人工复核后重测；复核位置见问题文件名处'
                 % (finding.get('old8', ''), finding.get('new8', '')),
                 note='【基准表被改动】%s' % finding['detail'])
         else:

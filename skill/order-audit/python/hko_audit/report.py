@@ -126,8 +126,73 @@ def _split_problem(detail):
     return d, should, actual
 
 
-def _short_loc(locations):
+# 2.6.6 对外统一动作句（内部纪律文档里的「重跑」不改）
+REVIEW_PHRASE = '需人工复核后重测；复核位置见问题文件名处'
+_REVIEW_PATS = (
+    r'请按上方位置核对后重跑', r'请核对后重跑',
+    r'改完告诉我重跑', r'请重跑', r'请人工核对后重跑',
+)
+
+
+def _tidy_phrase(detail):
+    """旧动作句 → 统一对外句；没有动作句则原样保留。"""
+    s = str(detail or '').strip()
+    for pat in _REVIEW_PATS:
+        s = re.sub(r'[；;]?\s*' + pat + r'\s*', '', s)
+    s = re.sub(r'[；;]\s*$', '', s).strip()
+    for pat in _REVIEW_PATS:
+        if pat in s:
+            s = re.sub(pat, REVIEW_PHRASE, s)
+    return s
+
+
+def _arrow_problem_text(f):
+    """2.6.6：finding → C 列箭头文本（应为 → 实为），每条一行。
+
+    品名类按 should/actual 分号配对生成「字段：应为 → 实为」；
+    光度/数量类把 detail 里的 sph/cyl 箭头规范成「…：应为 → 实为」；
+    其余原样返回，只做动作句统一。不拆行（同一 finding 仍是一行，\n 换行）。
+    """
+    detail = str(f.get('detail') or '').strip()
+    stage = str(f.get('step_name') or f.get('stage') or '')
+    kind = f.get('kind')
+    area = str(f.get('area') or '')
+    # 品名类：should/actual 分号配对 + fields 字段名
+    if kind == 'product' or stage == '直径归类' or '品名处' in area:
+        should = str(f.get('should') or '').strip()
+        actual = str(f.get('actual') or '').strip()
+        if should and actual and should != '—':
+            fields = f.get('fields') or ['折射率', '膜层', '材质码', '直径']
+            ss = [x.strip() for x in should.split('；')]
+            aa = [x.strip() for x in actual.split('；')]
+            out = []
+            for i, sv in enumerate(ss):
+                av = aa[i] if i < len(aa) else '空'
+                name = fields[i] if i < len(fields) else (
+                    re.search(r'(折射率|膜层|材质码|直径)', detail).group(1)
+                    if re.search(r'(折射率|膜层|材质码|直径)', detail) else '差异')
+                out.append('%s：%s → %s' % (name, sv or '空', av or '空'))
+            return '\n'.join(out)
+    # 光度/数量类：detail 已是逐行 sph/cyl 箭头，统一箭头空格
+    if (kind == 'power' or stage in ('光度正负', '二维表填位')
+            or '光度区' in area):
+        lines = []
+        for ln in detail.split('\n'):
+            ln = _tidy_phrase(ln)
+            if not ln:
+                continue
+            ln = re.sub(r'\s*→\s*', ' → ', ln)
+            ln = re.sub(r'\s*：\s*', '：', ln)
+            lines.append(ln)
+        if lines:
+            return '\n'.join(lines)
+    return _tidy_phrase(detail)
+
+
+def _short_loc(locations, area=None):
     """位置串缩写（2.6.4 全局应用）：每段只留单据类型，表格名/品名/格坐标丢弃。
+
+    2.6.6：传入 area 时直接返回区域文本（F 列只写区域），跳过 sph/cyl 保留逻辑。
 
     用户 2026-12-16 确认全局应用（含 28/32 基线报告——位置列文本变化属
     「报告展示变化、判定不变」，JSON locations 不动）。单据类型判定：
@@ -135,6 +200,8 @@ def _short_loc(locations):
     （`合并二维表 / sph=X cyl=Y：…`）；无法识别单据类型的段走 legacy
     缩写管道兜底（U8 总表/备注文件等，保守不丢信息）。
     """
+    if area:
+        return area
     if not locations:
         return ''
     loc = '；'.join(str(x) for x in locations if str(x).strip())
@@ -231,7 +298,7 @@ def write_audit_report(results, out_dir, manifest=None, filename='核对报告.x
     soft_orders = set()
     supply_orders = set()
 
-    def emit(order, stage, level, prob, should, actual, loc, fallback_names):
+    def emit(order, stage, level, prob, should, actual, loc, fallback_names, area=None):
         hard = ('不一致' in str(level) and '需人工' not in str(level))
         if hard:
             hard_orders.add(order)
@@ -239,7 +306,8 @@ def write_audit_report(results, out_dir, manifest=None, filename='核对报告.x
             soft_orders.add(order)
             if '缺' in str(prob):
                 supply_orders.add(order)
-        rows.append((order, stage, prob, should, actual, loc or fallback_names))
+        rows.append((order, stage, prob, should, actual,
+                     area or loc or fallback_names))
 
     for res in results:
         res = res if isinstance(res, dict) else res.__dict__
@@ -261,26 +329,34 @@ def write_audit_report(results, out_dir, manifest=None, filename='核对报告.x
                         continue  # 无显式字段的 finding 下面合并渲染
                     if not f.get('detail'):
                         continue
-                    emit(order, stage, f.get('level'), f['detail'],
+                    prob = _arrow_problem_text(f)
+                    emit(order, stage, f.get('level'), prob,
                          f.get('should'), f.get('actual'),
-                         _short_loc(f.get('locations')), fallback_names)
+                         _short_loc(f.get('locations')), fallback_names,
+                         area=f.get('area'))
                 implicit = [f for f in fl
                             if not f.get('hidden') and f.get('should') is None]
                 if implicit:
-                    detail = '；'.join(f['detail'] for f in implicit if f.get('detail'))
+                    # 2.6.6：逐条箭头化后换行拼接（不拆 finding 行），区域取首条
+                    texts = [_arrow_problem_text(f) for f in implicit
+                             if f.get('detail')]
+                    detail = '\n'.join(texts)
                     if not detail:
                         continue
                     lvl = ('不一致' if any(f.get('level') == '不一致' for f in implicit)
                            else '需人工复核')
+                    area = next((f.get('area') for f in implicit if f.get('area')), None)
                     prob, should, actual = _split_problem(detail)
-                    emit(order, stage, lvl, prob, should, actual, '', fallback_names)
+                    emit(order, stage, lvl, prob, should, actual, '', fallback_names,
+                         area=area)
             else:
                 if sv.get('status') in (None, '', '通过'):
                     continue
                 detail = sv.get('detail') or ''
                 if not detail:
                     continue
-                prob, should, actual = _split_problem(detail)
+                prob = _tidy_phrase(_arrow_problem_text({'detail': detail, 'step_name': stage}))
+                prob, should, actual = _split_problem(prob)
                 emit(order, stage, sv.get('status'), prob, should, actual, '',
                      fallback_names)
         # R2 分桶补充：品名映射近似/不一致/未收录/未核对 → 需确认（legacy 口径）

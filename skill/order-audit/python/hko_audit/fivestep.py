@@ -281,11 +281,16 @@ def apply_to_result(res, findings):
         if cur['status'] == '通过' or f['level'] == '不一致':
             cur['status'] = f['level']
         cur['detail'] = (cur['detail'] + '；' if cur['detail'] else '') + f['detail']
-        cur['findings'].append({
+        _item = {
             'detail': f['detail'], 'level': f['level'],
             'should': f.get('should'), 'actual': f.get('actual'),
             'locations': f.get('locations') or [], 'hidden': bool(f.get('hidden')),
-        })
+        }
+        # 2.6.6：报告渲染元数据（箭头化/区域化）必须透传，否则 F 列区域化失效
+        for _k in ('kind', 'area', 'fields'):
+            if _k in f:
+                _item[_k] = f[_k]
+        cur['findings'].append(_item)
         if f['level'] == '不一致' and hardest is None:
             hardest = name + '不一致'
     res.steps = steps

@@ -72,6 +72,7 @@ def write_standard_report(json_path, out_path):
     import json as _json
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
+    from hko_audit.report import _arrow_problem_text, _tidy_phrase
 
     with open(json_path, encoding='utf-8') as f:
         data = _json.load(f)
@@ -107,12 +108,18 @@ def write_standard_report(json_path, out_path):
         typ = i.get('Type', '')
         stage = step_map.get(typ, '需确认')
         detail = i.get('Detail', '')
+        # 2.6.6：与订单包线同口径——C 列箭头化、F 列区域化、动作句统一
+        detail = _arrow_problem_text({'detail': detail, 'step_name': stage})
+        loc = str(i.get('Location', '') or '')
+        area = ('合并二维表品名处' if '品名' in loc
+                else '合并二维表 光度区' if 'sph=' in loc
+                else loc)
         ws.cell(r, 1, i.get('Order', ''))
         ws.cell(r, 2, stage)
         ws.cell(r, 3, detail)
         ws.cell(r, 4, '—')
         ws.cell(r, 5, '—')
-        ws.cell(r, 6, i.get('Location', ''))
+        ws.cell(r, 6, area)
         for c in range(1, 7):
             ws.cell(r, c).font = Font(color='000000')
             ws.cell(r, c).alignment = Alignment(wrap_text=True, vertical='center')

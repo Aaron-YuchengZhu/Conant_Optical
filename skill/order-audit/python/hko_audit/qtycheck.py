@@ -628,7 +628,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             # legacy audit.ps1 L2429：Detail = sheet：issue；表头：evidence。
             power_findings.append({
                 'step_name': '光度正负', 'level': '不一致',
-                'detail': '光度列符号或顺序与客户PO不一致；请核对列顺序后重跑',
+                'detail': '光度列符号或顺序与客户PO不一致；需人工复核后重测；复核位置见问题文件名处',
                 'should': '—',
                 'actual': '%s：%s；表头：%s' % (
                     sname, info['power_header_issue'], info['power_header_evidence']),
@@ -639,7 +639,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             # legacy audit.ps1 L2438：Detail = sheet：issue；证据：evidence。
             power_findings.append({
                 'step_name': '光度正负', 'level': '不一致',
-                'detail': '小计行与明细矩阵光度列未对齐；请对齐后重跑',
+                'detail': '小计行与明细矩阵光度列未对齐；需人工复核后重测；复核位置见问题文件名处',
                 'should': '—',
                 'actual': '%s：%s；证据：%s' % (
                     sname, info['subtotal_power_issue'], info['subtotal_power_evidence']),
@@ -897,6 +897,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
                 'step_name': '光度正负', 'level': '不一致',
                 'detail': '二维表光度区实为「%s」，应为「%s」' % (actual, should),
                 'should': should, 'actual': actual,
+                'kind': 'power', 'area': '合并二维表 光度区',
                 # 2.6.4：位置 sph/cyl 化（箭头=应填侧→现填侧），不再用 R18:R22 坐标
                 'locations': ['%s / %s / %s' % (
                     merge_leaf, sname, '；'.join(pair_desc))],
@@ -906,9 +907,9 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             side = '右侧' if bad_sign > 0 else '左侧'
             power_findings.append({
                 'step_name': '光度正负', 'level': '不一致',
-                'detail': '二维表光度区有 %s 片错填在%s；请按写反明细核对' % (
-                    _fmt(bad_qty), side),
+                'detail': '二维表光度区有 %s 片错填在%s' % (_fmt(bad_qty), side),
                 'should': '—', 'actual': '—',
+                'kind': 'power', 'area': '合并二维表 光度区',
                 'locations': ['%s / %s' % (merge_leaf, sname)],
             })
 
@@ -1055,8 +1056,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
     extra = max(0, len(sorted_items) - 3) + qty_extra
     if extra:
         num_txt.append('另 %d 处见 Excel「问题清单」页' % extra)
-    guide = ('请核对上方 %d 处，改完告诉我重跑。' % len(sorted_items)
-             if sorted_items else '请核对来源单据与二维表数量，改完告诉我重跑。')
+    guide = '需人工复核后重测；复核位置见问题文件名处'
     detail = lead + '。' + '；'.join(num_txt) + '。' + guide
     if len(detail) > 300:
         detail = detail[:297] + '…'
@@ -1094,7 +1094,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
     else:
         # 无法定位具体格子（如 PO/二维表口径差）：软短句，不套硬模板
         findings = [{'step_name': '二维表填位', 'level': '需人工复核',
-                     'detail': '数量差异未能定位；请按原单核对数量后重跑',
+                     'detail': '数量差异未能定位；需人工复核后重测；复核位置见问题文件名处',
                      'should': '—', 'actual': '—', 'locations': locations}]
 
     # ---- 2.6.3 逐格箭头 finding：PO 矩阵 vs 二维表共有坐标数量不等 ----
@@ -1110,30 +1110,57 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             loc_parts.append('另 %d 格见证据页' % (len(arrow_sorted) - 8))
         arrow_finding = {
             'step_name': '二维表填位', 'level': '不一致',
-            'detail': '二维表光度矩阵数量与原单不一致；请核对后重跑',
+            # 2.6.6：问题列逐格箭头（应为 → 实为），动作句去掉
+            'detail': '\n'.join('sph=%s cyl=%s：%s → %s' % (
+                d['sph'], d['cyl'], _fmt(d['po']), _fmt(d['mg']))
+                for d in arrow_sorted[:8])
+                      + ('\n另 %d 格见证据页' % (len(arrow_sorted) - 8)
+                         if len(arrow_sorted) > 8 else ''),
             'should': '—', 'actual': '—',
+            'kind': 'power', 'area': '合并二维表 光度区',
             'locations': ['%s / %s' % (merge_leaf, '；'.join(loc_parts))],
         }
         findings.append(arrow_finding)
 
     # ---- 2.6.4 双向缺失/多余显性化：po_only / mg_only / 光度写反配对 ----
     if missing_extra:
-        lines = []
-        lines += flip_written
+        lines = []       # 完整证据（locations 保留）
+        detail_lines = []  # 2.6.6 问题列箭头（应为 → 实为）
+        flip_details = []
+        for _fw in flip_written:
+            lines.append(_fw)
+            _m = re.match(
+                r'原单 sph=(\S+) cyl=(\S+)：([^\s（]+) → 二维表 sph=(\S+) cyl=(\S+)：([^\s（]+)（光度写反）',
+                _fw)
+            if _m:
+                flip_details.append('%s cyl=%s：%s → %s cyl=%s：%s' % _m.groups())
+            else:
+                flip_details.append(_fw)
+        # 与验收示例一致：三条写反按 SPH 降序（-3.75 / -2.75 / -0.75）
+        detail_lines = sorted(flip_details, key=lambda x: (
+            float(re.match(r'([+-]?\d+(?:\.\d+)?)', x).group(1))
+            if re.match(r'([+-]?\d+(?:\.\d+)?)', x) else 0))
         for p in sorted(rest_missing, key=lambda x: -x['qty'])[:16]:
             if p['side'] == 'po_only':
                 lines.append('原单 sph=%s cyl=%s：%s、二维表缺（%s→空）'
                              % (p['sph'], p['cyl'], _fmt(p['qty']), _fmt(p['qty'])))
+                detail_lines.append('sph=%s cyl=%s：%s → 空'
+                                    % (p['sph'], p['cyl'], _fmt(p['qty'])))
             else:
                 lines.append('二维表 sph=%s cyl=%s：%s、原单无（空→%s）'
                              % (p['sph'], p['cyl'], _fmt(p['qty']), _fmt(p['qty'])))
+                detail_lines.append('空 → sph=%s cyl=%s：%s'
+                                    % (p['sph'], p['cyl'], _fmt(p['qty'])))
         n_rest = len(rest_missing)
         if n_rest > 16:
-            lines.append('另 %d 处见证据页' % (n_rest - 16))
+            extra = '另 %d 处见证据页' % (n_rest - 16)
+            lines.append(extra)
+            detail_lines.append(extra)
         findings.append({
             'step_name': '光度正负', 'level': '不一致',
-            'detail': '光度矩阵有缺失/多余格；请按上方位置核对后重跑',
+            'detail': '\n'.join(detail_lines),
             'should': '—', 'actual': '—',
+            'kind': 'power', 'area': '合并二维表 光度区',
             'locations': ['%s / %s' % (merge_leaf, ln) for ln in lines
                           if ln],
         })

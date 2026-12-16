@@ -86,7 +86,7 @@ def judge_order(order, res, po_path, pi_desc, p1, p2, merge_name=''):
                 loc = '对照表 %s%d %s列' % (
                     r1.get('Sheet', ''), r1.get('Row', 0), r1.get('CompanyCol', ''))
                 issues.append({
-                    'detail': '对照表未写材质码 %s；请补录后重跑' % codes,
+                    'detail': '对照表未写材质码 %s；需人工复核后重测；复核位置见问题文件名处' % codes,
                     'note': '【品名复核】%s公司品名「%s」漏了材质码 %s（PO「%s」）'
                             % (loc, r1.get('Company', ''), codes, po_name),
                 })
@@ -111,7 +111,7 @@ def judge_order(order, res, po_path, pi_desc, p1, p2, merge_name=''):
         r2, m2, ev2 = mapping.match_layered(pi_desc, p2, 'Invoice', is_invoice=True)
         if r2 and (m2.startswith('近似') or m2 in ('签名一致(缺直径)',)):
             issues.append({
-                'detail': '发票品名近似匹配；请确认是否同一产品',
+                'detail': '发票品名近似匹配；需人工复核后重测；复核位置见问题文件名处',
                 'note': '【品名】发票品名「%s」%s命中「%s」（对照表 %s 第 %s 行）'
                         % (pi_desc, m2, r2.get('Invoice', ''),
                            r2.get('Sheet', ''), r2.get('Row', '')),

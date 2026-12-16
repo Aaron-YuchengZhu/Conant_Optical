@@ -352,12 +352,17 @@ def _product_checks(res, mf, rows, iv, files, merges, invoices, mapping_info,
     if nc_result:
         step_findings = []
         for f in nc_result['findings']:
-            step_findings.append({
+            _sf = {
                 'step': '', 'step_name': f['step'], 'level': f['status'],
                 'detail': f['detail'], 'should': f.get('should', '—'),
                 'actual': f.get('actual', '—'),
                 'locations': f.get('locations', []),
-            })
+            }
+            # 2.6.6：品名箭头化/区域化元数据透传（勿在中间层过滤掉）
+            for _k in ('kind', 'area', 'fields'):
+                if _k in f:
+                    _sf[_k] = f[_k]
+            step_findings.append(_sf)
         # 待甄别（弱证据）：无可见需确认行时挂隐藏 steps 条目（只计数不渲染）
         has_confirm_row = any(f['step'] == '需确认'
                              for f in nc_result['findings'])
@@ -515,7 +520,7 @@ def _product_checks(res, mf, rows, iv, files, merges, invoices, mapping_info,
     elif amount_bad:
         step_findings.append({
             'step_name': fivestep.STEPS['4'], 'level': '需人工复核',
-            'detail': '发票金额差异未能定位；请按数量×单价核对后重跑',
+            'detail': '发票金额差异未能定位；需人工复核后重测；复核位置见问题文件名处',
             'should': '—', 'actual': '—', 'locations': [_pi_loc],
         })
     return step_findings, amount_bad
