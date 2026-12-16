@@ -100,6 +100,84 @@ def parse_po_matrix(path):
     return None
 
 
+def parse_sph_cyl_matrix(path):
+    """解析 PO 的 SPH(行)×CYL(列) 矩阵（2.6.3，业务口径：CYL 是列、SPH 是行）。
+
+    识别特征（有度片任务单同源的 PO 模板）：
+      - 某行首格为「SPH/CYL」，其右侧连续数值为 CYL 列头，×100 整数
+        （0, -25 … -600 → /100 存两位小数）；
+      - 数据区每行首格是 SPH 值（×100 整数），其余格为数量；
+      - 底部行首格为「SUB」，后接各 CYL 列合计（末列常为全单总计，不入 sub）；
+      - 双区：数据区出现首格 `(-/+)` 或 `(+/-)`，或表末有第二块 `SPH/CYL`
+        表头 → 记录 marker；`(+/-)` 时第二块区 SPH 符号取反。
+
+    返回 {'cells': {(sph, cyl): qty}, 'sub': {cyl: qty}, 'marker': str,
+          'sph_set': set, 'cyl_set': set} 或 None。与 parse_po_matrix 并存，
+    调用处按模板特征分流。
+    """
+    try:
+        sheets = read_sheets(path)
+    except Exception:
+        return None
+    for _sname, rows in sheets.items():
+        blocks = []
+        for ri, row in enumerate(rows[:30]):
+            cells = [cell_text(v).strip() for v in row]
+            if cells and cells[0].upper().replace(' ', '') == 'SPH/CYL':
+                blocks.append(ri)
+        if not blocks:
+            continue
+        all_cells, sub, marker = {}, {}, ''
+        for bi, hdr_idx in enumerate(blocks):
+            hdr = [cell_text(v).strip() for v in rows[hdr_idx]]
+            cyl_labels = {}
+            for ci in range(1, len(hdr)):
+                lab = _norm_power(hdr[ci], po_scale=True)
+                if lab is not None:
+                    cyl_labels[ci] = lab
+            if not cyl_labels:
+                continue
+            end = blocks[bi + 1] if bi + 1 < len(blocks) else len(rows)
+            for ri in range(hdr_idx + 1, end):
+                row = rows[ri]
+                first = cell_text(row[0]).strip() if row else ''
+                fu = first.upper().replace(' ', '')
+                if fu in ('(-/+)', '(+/-)'):
+                    marker = fu
+                    continue
+                if fu in ('SUB', 'SUBTOTAL', 'TOTAL', '总计', '小计', '合计'):
+                    for ci, lab in cyl_labels.items():
+                        q = cell_text(row[ci]).strip() if ci < len(row) else ''
+                        if q and _RE_NUM.match(q):
+                            try:
+                                sub[lab] = sub.get(lab, 0.0) + float(q)
+                            except (TypeError, ValueError):
+                                pass
+                    continue
+                sph = _norm_power(first, po_scale=True)
+                if sph is None:
+                    continue
+                if marker == '(+/-)' and bi > 0:
+                    flipped = _flip(sph)
+                    if flipped:
+                        sph = flipped
+                for ci, cyl in cyl_labels.items():
+                    q = cell_text(row[ci]).strip() if ci < len(row) else ''
+                    if q and _RE_NUM.match(q):
+                        try:
+                            qty = float(q)
+                        except (TypeError, ValueError):
+                            continue
+                        if qty > 0:
+                            k = (sph, cyl)
+                            all_cells[k] = all_cells.get(k, 0.0) + qty
+        if all_cells or sub:
+            return {'cells': all_cells, 'sub': sub, 'marker': marker,
+                    'sph_set': set(k[0] for k in all_cells),
+                    'cyl_set': set(k[1] for k in all_cells)}
+    return None
+
+
 def parse_merge_matrix(merge_rows_with_sheets):
     """解析二维表各 sheet 的光度矩阵。
 

@@ -113,7 +113,8 @@ def sheet_qty(rows, strict=False, profile='hko'):
         'label_qtys': [], 'label_qty': None, 'label_conflict': False,
         'matrix_col_sum': {}, 'matrix_cells': {}, 'matrix_rows': {},
         'cell_tags': {}, 'row_labels': {}, 'row_head_col': -1,
-        'col_diff_tagtxts': [], 'col_diff_data': [],
+        'cell_map': {}, 'cell_tag_items': {}, 'marker': '',
+        'col_diff_tagtxts': [], 'col_diff_data': [], 'col_diff_tagitems': [],
         'bad_cells': [], 'row_capped': False,
         'cell_qty': {}, 'base_rows': {}, 'add_cols': {},
         'matrix_sum': 0.0, 'mirror_center': -1,
@@ -185,12 +186,23 @@ def sheet_qty(rows, strict=False, profile='hko'):
 
     # SPH 行头列（2.6.2 需求2a）：单光矩阵表头行里写着 SPH/CYL 的列即行头，
     # 行号 → SPH 值记入 row_labels，供明细格定位（如 J18(SPH-2.75/CYL0.00)）。
-    if info['matrix_found'] and not info['dual'] and info['header_row'] > 0:
+    if info['matrix_found'] and info['header_row'] > 0:
+        if not info['dual']:
+            for c in range(1, cols + 1):
+                t = _cell_at(rows, info['header_row'], c)
+                if t and re.search(r'SPH\s*/\s*CYL', t, re.I):
+                    info['row_head_col'] = c
+                    break
+        # 中心标记（双区矩阵）：(-/+) / (+/-) 所在列同时是 SPH 行头列
+        # （2.6.3：K6=(-/+)、K7..K31=SPH 行头，符号按 marker 加在 cell_map）。
         for c in range(1, cols + 1):
-            t = _cell_at(rows, info['header_row'], c)
-            if t and re.search(r'SPH\s*/\s*CYL', t, re.I):
-                info['row_head_col'] = c
+            mt = _cell_at(rows, info['header_row'], c) or ''
+            if re.fullmatch(r'\(\s*[-+]\s*/\s*[-+]\s*\)', mt):
+                info['mirror_center'] = c
+                info['marker'] = re.sub(r'\s+', '', mt).upper()
                 break
+        if info['mirror_center'] > 0 and info['row_head_col'] < 0:
+            info['row_head_col'] = info['mirror_center']
 
     # SUB 合计：只统计表头度数范围内的列
     if info['sub_row'] > 0:
@@ -257,6 +269,29 @@ def sheet_qty(rows, strict=False, profile='hko'):
                         info['cell_tags'].setdefault(c, []).append(
                             '%s%d%s=%s' % (letter, r, tag,
                                            cell_text(_raw_at(rows, r, c)).strip()))
+                        # cell_map / cell_tag_items（2.6.3）：归一化 (sph,cyl) 坐标
+                        # → 数量，供 PO 逐格对照与箭头报位。双区符号：(-/+)=左负
+                        # 右正、(+/-)=左正右负（K 行头是绝对值形式，按区加符号）。
+                        if sph and cyl:
+                            try:
+                                cn = float(cyl)
+                                sn = float(sph)
+                            except (TypeError, ValueError):
+                                cn = sn = None
+                            if cn is not None and sn is not None:
+                                ck = '0.00' if abs(cn) < 1e-9 else '%+.2f' % cn
+                                if info['mirror_center'] > 0:
+                                    left_neg = info['marker'] != '(+/-)'
+                                    sv2 = (-abs(sn) if (c < info['mirror_center']) == left_neg
+                                           else abs(sn))
+                                    sk = '0.00' if abs(sn) < 1e-9 else '%+.2f' % sv2
+                                else:
+                                    sk = '0.00' if abs(sn) < 1e-9 else '%+.2f' % sn
+                                cell_ref = '%s%d' % (letter, r)
+                                info['cell_map'].setdefault((sk, ck), []).append(
+                                    (cell_ref, n))
+                                info['cell_tag_items'].setdefault(c, []).append(
+                                    (cell_ref, sk, ck, n))
                         info['matrix_rows'].setdefault(c, []).append(r)
                 elif re.search(r'\d', v):
                     if len(info['bad_cells']) < 8:
@@ -265,13 +300,6 @@ def sheet_qty(rows, strict=False, profile='hko'):
         info['matrix_sum'] = sum(info['cell_qty'].values())
     elif info['matrix_found'] and info['matrix_col_sum']:
         info['matrix_sum'] = sum(info['matrix_col_sum'].values())
-
-    # ---- 镜像矩阵检测：表头文本中心标记 (-/+)，成对列合并成光度桶 ----
-    if info['matrix_found'] and info['header_row'] > 0:
-        for c in range(1, cols + 1):
-            if re.fullmatch(r'\(\s*[-+]\s*/\s*[-+]\s*\)', _cell_at(rows, info['header_row'], c)):
-                info['mirror_center'] = c
-                break
 
     # ---- 镜像左右臂数量/单元格（3.2 PO 极性→镜像侧别） ----
     if info['mirror_center'] > 0:
@@ -387,10 +415,13 @@ def sheet_qty(rows, strict=False, profile='hko'):
                     info['col_diff_briefs'].append(
                         '%s，小计 %s、明细合计 %s，差 %s' % (pair_txt, _fmt(sv), _fmt(ms), _fmt(abs(d))))
                     _tags = []
+                    _titems = []
                     for c in (lc, rc):
                         _tags += info['cell_tags'].get(c, [])
+                        _titems += info['cell_tag_items'].get(c, [])
                     info['col_diff_tagtxts'].append(
                         '、'.join(_tags[:8]) + (' 等 %d 格' % len(_tags) if len(_tags) > 8 else ''))
+                    info['col_diff_tagitems'].append(_titems)
                     info['col_diff_data'].append({'sv': sv, 'ms': ms})
             else:
                 for c in sorted(info['qty_cols']):
@@ -426,6 +457,7 @@ def sheet_qty(rows, strict=False, profile='hko'):
                     _tags = info['cell_tags'].get(c, [])
                     info['col_diff_tagtxts'].append(
                         '、'.join(_tags[:8]) + (' 等 %d 格' % len(_tags) if len(_tags) > 8 else ''))
+                    info['col_diff_tagitems'].append(info['cell_tag_items'].get(c, []))
                     info['col_diff_data'].append({'sv': sv, 'ms': ms})
 
     # ---- 合计层面不一致（无逐列差异时）：标签/小计/明细合计三值互校 ----
@@ -564,6 +596,7 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
     sheet_flip_ctx = []  # 2b 方向判定素材（2.6.2）
     sheet_eff_qtys = []  # legacy $mergeSheets[].Qty：SUB 优先 → 标签 → 明细合计
     merge_dv, dv_base_rows, dv_add_cols = {}, {}, {}
+    merge_cell_map = {}  # (sph,cyl) → [(cell, qty)]，跨 sheet 合并（2.6.3）
     merge_leaf = os.path.basename(mf)
     for sname, rows in sheets.items():
         sname = re.sub(r'^#', '', sname)
@@ -573,6 +606,9 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             info = sheet_qty(rows, strict=strict, profile=profile)
         except Exception:
             continue
+        if info['cell_map']:
+            for k, lst in info['cell_map'].items():
+                merge_cell_map.setdefault(k, []).extend(lst)
         eff = (info['sub_qty'] if info['sub_qty'] is not None and info['sub_qty'] > 0
                else info['label_qty'] if info['label_qty'] is not None and info['label_qty'] > 0
                else info['matrix_sum'] if info['matrix_found'] and info['matrix_sum'] > 0
@@ -633,7 +669,9 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
                 for i, cd in enumerate(info['col_diff_data']):
                     cols_ctx.append((cd['sv'], cd['ms'],
                                      info['col_diff_tagtxts'][i]
-                                     if i < len(info['col_diff_tagtxts']) else None))
+                                     if i < len(info['col_diff_tagtxts']) else None,
+                                     info['col_diff_tagitems'][i]
+                                     if i < len(info['col_diff_tagitems']) else None))
                 if info['sub_qty'] is not None and info['matrix_sum'] > 0:
                     sheet_flip_ctx.append({'sv': info['sub_qty'], 'ms': info['matrix_sum'],
                                            'cols': cols_ctx,
@@ -734,6 +772,55 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             and abs(float(source_qty) - merge_qty_total) > 1e-4):
         ext_diff = float(source_qty) - merge_qty_total
 
+    # ---- 2.6.3 双区矩阵逐格对照：PO(SPH×CYL) vs 二维表，共有坐标数量比对 ----
+    po_cell_map, po_markers = {}, []
+    for pf in (po_files or []):
+        try:
+            pm = power_matrix.parse_sph_cyl_matrix(pf)
+        except Exception:
+            pm = None
+        if pm:
+            po_markers.append(pm.get('marker') or '')
+            for k, v in pm['cells'].items():
+                po_cell_map[k] = po_cell_map.get(k, 0.0) + v
+    arrow_diffs = []   # {'sph','cyl','po','mg','cell'}
+    cellmap_notes = []
+    if merge_cell_map and po_cell_map:
+        for k in sorted(set(merge_cell_map) | set(po_cell_map)):
+            pv = po_cell_map.get(k, 0.0)
+            mvs = merge_cell_map.get(k) or []
+            mv = sum(q for _c, q in mvs)
+            if abs(pv - mv) <= 1e-4:
+                continue
+            if mvs and pv > 1e-4:
+                # 双方都有该坐标且数量不等 → 硬判（箭头报位）
+                arrow_diffs.append({'sph': k[0], 'cyl': k[1], 'po': pv,
+                                    'mg': mv, 'cell': mvs[0][0]})
+            elif mv > 0 and pv <= 1e-4:
+                # PO 矩阵无此坐标（或为 0）：弱证据，不硬判（防误伤分单/镜像）
+                cellmap_notes.append('二维表有 sph=%s cyl=%s=%s、原单矩阵无' % (
+                    k[0], k[1], _fmt(mv)))
+            elif not mvs and pv > 0:
+                cellmap_notes.append('PO 有 sph=%s cyl=%s=%s、二维表无' % (
+                    k[0], k[1], _fmt(pv)))
+        if (po_markers and len([m for m in po_markers if m])
+                and any(m and m != po_markers[0] for m in po_markers)):
+            cellmap_notes.append('PO 与二维表双区标记不一致（%s）' % '、'.join(
+                m or '无' for m in po_markers))
+
+    def _arrowize(items):
+        """差异明细格标签 → 箭头报位（PO 有坐标且数量不等才出箭头）。"""
+        outs = []
+        for it in items:
+            cell, sk, ck, mg = it[0], it[1], it[2], it[3]
+            pv = po_cell_map.get((sk, ck))
+            if pv is not None and abs(pv - mg) > 1e-4:
+                outs.append('%s：sph=%s cyl=%s：%s→%s' % (
+                    cell, sk, ck, _fmt(pv), _fmt(mg)))
+            else:
+                outs.append('%s(SPH%s/CYL%s)=%s' % (cell, sk, ck, _fmt(mg)))
+        return outs
+
     # ---- 2b 方向判定（2.6.2）：内部小计/明细不一致时，用第三方合计裁定谁被改。
     # 硬门槛保护：只在 source_qty 来自 PO（可信真值）时反转；PI 来源或缺失一律
     # 保持 legacy 原口径（「小计实为」），避免 28/32 漂移。
@@ -748,23 +835,33 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
             if sub_hit and not ms_hit:
                 # 小计与 PO 一致、明细不一致 → 明细被改：该 sheet 差异列的
                 # 文案按「明细合计实为、小计应为」反转。
-                pairs = ctx['cols'] or [(sv, ms, None)]
-                for csv, cms, tags in pairs:
+                pairs = ctx['cols'] or [(sv, ms, None, None)]
+                for csv, cms, tags, items in pairs:
                     flip_pairs[(_fmt(csv), _fmt(cms))] = '明细被改'
-                    if tags:
-                        flip_loc_tags.setdefault(ctx['loc_idx'], []).append(tags)
+                    if tags or items:
+                        flip_loc_tags.setdefault(ctx['loc_idx'], []).append(
+                            (tags, items))
             elif ms_hit and not sub_hit:
-                pairs = ctx['cols'] or [(sv, ms, None)]
-                for csv, cms, _t in pairs:
+                pairs = ctx['cols'] or [(sv, ms, None, None)]
+                for csv, cms, _t, _i in pairs:
                     flip_pairs[(_fmt(csv), _fmt(cms))] = '小计被改'  # 原口径，不反转
         # loc 追加必须在 qty_evidence 拷贝 mismatch_locs 之前（字符串不可变，
         # 后改 mismatch_locs 不影响已 extend 进 qty_evidence 的旧引用）。
-        for i, tags in flip_loc_tags.items():
-            tag_txt = '；差异明细格 ' + '；'.join(tags)
+        # 2.6.3：差异明细格标签箭头化——PO 有同坐标且数量不等时出
+        # 「sph=X cyl=Y：应为→实为」，否则保留原 (SPH../CYL..)=N 格式。
+        for i, entries in flip_loc_tags.items():
+            outs = []
+            for tags, items in entries:
+                if items:
+                    outs += _arrowize(items[:8])
+                elif tags:
+                    outs.append(tags)
+            tag_txt = '；差异明细格 ' + '；'.join(o for o in outs if o)
             if i < len(mismatch_locs) and tag_txt not in mismatch_locs[i]:
                 mismatch_locs[i] = mismatch_locs[i] + tag_txt
 
-    if not mismatch_details and not dv_diffs and ext_diff is None:
+    if (not mismatch_details and not dv_diffs and ext_diff is None
+            and not arrow_diffs):
         return power_findings, notes
 
     matrix_label_mismatch = bool(mismatch_details)
@@ -865,4 +962,24 @@ def check_order_qty(mf, po_files=None, strict=False, profile='hko',
         findings = [{'step_name': '二维表填位', 'level': '需人工复核',
                      'detail': '数量差异未能定位；请按原单核对数量后重跑',
                      'should': '—', 'actual': '—', 'locations': locations}]
+
+    # ---- 2.6.3 逐格箭头 finding：PO 矩阵 vs 二维表共有坐标数量不等 ----
+    # 问题列短句 + 位置列箭头（sph=X cyl=Y：应为→实为），≤8 格超出计数。
+    if arrow_diffs:
+        arrow_sorted = sorted(arrow_diffs,
+                              key=lambda d: -abs(d['po'] - d['mg']))
+        loc_parts = ['%s：sph=%s cyl=%s：%s→%s（原单%s，二维表%s）' % (
+            d['cell'], d['sph'], d['cyl'], _fmt(d['po']), _fmt(d['mg']),
+            _fmt(d['po']), _fmt(d['mg'])) for d in arrow_sorted[:8]]
+        if len(arrow_sorted) > 8:
+            loc_parts.append('另 %d 格见证据页' % (len(arrow_sorted) - 8))
+        arrow_finding = {
+            'step_name': '二维表填位', 'level': '不一致',
+            'detail': '二维表光度矩阵数量与原单不一致；请核对后重跑',
+            'should': '—', 'actual': '—',
+            'locations': ['%s / %s' % (merge_leaf, '；'.join(loc_parts))],
+        }
+        findings.append(arrow_finding)
+    for w in cellmap_notes:
+        notes.append(w)
     return power_findings + findings, notes
