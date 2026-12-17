@@ -18,10 +18,12 @@
 | 路径 | 说明 |
 |---|---|
 | `skill/order-audit/` | 可直接安装的 skill（SKILL.md、router.py、python/、references/、profiles/） |
+| `demo/手动修改测试_20261216/` | 安装后演示用测试包与便签（含真实订单号/客户名，用户确认原样公开） |
+| `release/` | 可下载的 skill zip、安装说明与 SHA256 校验清单 |
 | `订单核对标准化空表.xlsx` | 标准表模板（空表） |
 | `README.md` / `CHANGELOG.md` | 使用说明 / 逐版本修改记录 |
 
-本仓库**只存工具代码、文档与空模板，不含任何真实订单数据或客户信息**（`.gitignore` 排除测试集、对照表、PO/PI 原件、依赖目录）。
+`demo/` 中的订单源文件用于演示检出效果，包含真实订单号、客户名与 PO/二维表/PI 原件，用户已确认原样上传；使用时不要改动原件，复制后测试。OCR 依赖约 165 MB，超出单文件入库限制，放在 [GitHub Releases](https://github.com/Aaron-YuchengZhu/order-audit/releases)，仓库 `release/` 只放 skill 本体与说明。
 
 ---
 

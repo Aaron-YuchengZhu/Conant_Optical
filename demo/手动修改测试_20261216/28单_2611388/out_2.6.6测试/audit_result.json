@@ -1,0 +1,281 @@
+{
+  "manifest": {
+    "package": "28单_2611388",
+    "strict_power_layout": false,
+    "files": [
+      {
+        "file": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+        "role": "PO_RAW",
+        "confidence": 0.6,
+        "evidence": "HKO 客户订单命名惯例（订单号+正负片后缀）"
+      },
+      {
+        "file": "MXZ-FO-2611388 合并二维表（168）.xls",
+        "role": "MERGE",
+        "confidence": 0.99,
+        "evidence": "含「有度片任务单/订单编号」"
+      },
+      {
+        "file": "PI-MXZ-FO-2611388.xlsx",
+        "role": "PI",
+        "confidence": 0.97,
+        "evidence": "含 Description/Quantity/Unit Price/Total Amount"
+      }
+    ],
+    "po_source": [
+      "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls"
+    ],
+    "po_used_poc_fallback": false,
+    "pi_source": [
+      "PI-MXZ-FO-2611388.xlsx"
+    ],
+    "pi_fallback": false,
+    "mapping_evidence": [
+      {
+        "level": "指定",
+        "file": "客户信息汇总（中英文对照）.xlsx",
+        "entries": 0
+      }
+    ],
+    "chain": "A 客户PO→二维表 / B 二维表→PI / C PO→PI(传递,未单独核)",
+    "merge_first": {
+      "merge_files": [
+        "MXZ-FO-2611388 合并二维表（168）.xls"
+      ],
+      "used": true,
+      "reason": "二维表与 PI 数量合计不符（已出硬判定，未退回 PO↔PI）",
+      "namecheck": [
+        {
+          "order": "MXZ-FO-2611388",
+          "verdict": "已映射"
+        }
+      ]
+    },
+    "notes": "",
+    "remark_notes": {
+      "text_notes": [
+        {
+          "source": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+          "sheet": "PO",
+          "cell": "A2",
+          "text": "Purchase      Order",
+          "kind": "column"
+        },
+        {
+          "source": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+          "sheet": "PO",
+          "cell": "A4",
+          "text": "Supplier:",
+          "kind": "column"
+        },
+        {
+          "source": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+          "sheet": "PO",
+          "cell": "A5",
+          "text": "Product Type:",
+          "kind": "column"
+        },
+        {
+          "source": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+          "sheet": "PO",
+          "cell": "A6",
+          "text": "Delivery Date:",
+          "kind": "column"
+        },
+        {
+          "source": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+          "sheet": "PO",
+          "cell": "A8",
+          "text": "Remark:",
+          "kind": "column"
+        },
+        {
+          "source": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+          "sheet": "PO",
+          "cell": "A10",
+          "text": "Deliver to :",
+          "kind": "column"
+        },
+        {
+          "source": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+          "sheet": "PO",
+          "cell": "A12",
+          "text": "SPH/CYL",
+          "kind": "column"
+        },
+        {
+          "source": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+          "sheet": "PO",
+          "cell": "A94",
+          "text": "SUB",
+          "kind": "column"
+        }
+      ],
+      "image_notes": []
+    },
+    "baseline": {
+      "path": "F:\\WorkSpace\\HKO_Audit\\runs\\testing\\手动修改测试_20261216\\28单_2611388\\out_2.6.6测试\\audit_baseline.json",
+      "created": true,
+      "count": 3,
+      "note": "已建立文件基准（3 个文件），本次不检查文件变动"
+    },
+    "mapping_baseline": {
+      "file": "客户信息汇总（中英文对照）.xlsx",
+      "sha256": "6F7EA0C5",
+      "note": ""
+    },
+    "name_mapping": {
+      "file": "客户信息汇总（中英文对照）.xlsx",
+      "p1": 491,
+      "p2": 491,
+      "issues": 0,
+      "pending": 0
+    }
+  },
+  "results": [
+    {
+      "order": "MXZ-FO-2611388",
+      "status": "数量不一致（二维表↔PI）",
+      "po_qty": 286.0,
+      "pi_qty": 291.0,
+      "qty_diff": -5.0,
+      "inv_amount": 2662.65,
+      "calc_amount": 2662.65,
+      "amount_diff": 0.0,
+      "line_checks": [],
+      "notes": [
+        "二维表来源: MXZ-FO-2611388 合并二维表（168）.xls（数量合计 286）",
+        "PI来源: PI-MXZ-FO-2611388.xlsx（总数量 291）",
+        "【数量金额】二维表合计 286 ≠ PI 总数量 291，差 -5",
+        "【品名】；二维表品名与对照表映射不一致（1.60￠75非球面基片SH-HT MR-8 C5「1.74￠85非球面基片EMI MR-10」）；差异：折射率「1.60」→「1.74」，膜层「SH-HT」→「EMI」，材质码「MR8」→「MR10」，直径「65/70/75」→「85」；二维表同一 sheet 内品名互相冲突：1.60￠75非球面基片SH-HT MR-8 C5「1.74￠85非球面基片EMI MR-10」 ≠ D5:H5「1.60￠75非球面基片SH-HT MR-8」"
+      ],
+      "price_source": "PI",
+      "stages": {
+        "A_客户PO→二维表": {
+          "status": "需人工核对",
+          "detail": "包内无可解析的客户 PO（脏件/截图/矩阵），客户PO→二维表 未能自动核对；见备注/图片线索或跑 --preprocess"
+        },
+        "B_二维表→PI": {
+          "status": "数量不一致",
+          "detail": "二维表合计 286 ≠ PI 总数量 291"
+        },
+        "C_PO→PI": {
+          "status": "传递推导（未单独核对）",
+          "detail": "A+B 通过即隐含通过"
+        }
+      },
+      "steps": {
+        "直径归类": {
+          "status": "不一致",
+          "detail": "折射率：1.60 → 1.74\n膜层：SH-HT → EMI\n材质码：MR8 → MR10\n直径：75 → 85",
+          "findings": [
+            {
+              "detail": "折射率：1.60 → 1.74\n膜层：SH-HT → EMI\n材质码：MR8 → MR10\n直径：75 → 85",
+              "level": "不一致",
+              "should": "1.60；SH-HT；MR8；75",
+              "actual": "1.74；EMI；MR10；85",
+              "locations": [
+                "对照表《客户信息汇总（中英文对照）.xlsx》→ 工作表「香港HKO」→ 第 36 行 B 列",
+                "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls / E5",
+                "PI-MXZ-FO-2611388.xlsx / Invoice / A13",
+                "MXZ-FO-2611388 合并二维表（168）.xls / 1.60￠75非球面基片SH-HT MR-8 / C5、D5:H5"
+              ],
+              "hidden": false,
+              "kind": "product",
+              "area": "合并二维表品名处",
+              "fields": [
+                "折射率",
+                "膜层",
+                "材质码",
+                "直径"
+              ]
+            }
+          ]
+        },
+        "光度正负": {
+          "status": "不一致",
+          "detail": "二维表光度区有 14 片错填在右侧；-3.75 cyl=0.00：10 → +3.75 cyl=0.00：10\n-2.75 cyl=-1.50：2 → +2.75 cyl=-1.50：2\n-0.75 cyl=-2.00：2 → +6.00 cyl=-1.25：2",
+          "findings": [
+            {
+              "detail": "二维表光度区有 14 片错填在右侧",
+              "level": "不一致",
+              "should": "—",
+              "actual": "—",
+              "locations": [
+                "MXZ-FO-2611388 合并二维表（168）.xls / 1.60￠75非球面基片SH-HT MR-8"
+              ],
+              "hidden": false,
+              "kind": "power",
+              "area": "合并二维表 光度区"
+            },
+            {
+              "detail": "-3.75 cyl=0.00：10 → +3.75 cyl=0.00：10\n-2.75 cyl=-1.50：2 → +2.75 cyl=-1.50：2\n-0.75 cyl=-2.00：2 → +6.00 cyl=-1.25：2",
+              "level": "不一致",
+              "should": "—",
+              "actual": "—",
+              "locations": [
+                "MXZ-FO-2611388 合并二维表（168）.xls / 原单 sph=-0.75 cyl=-2.00：2 → 二维表 sph=+6.00 cyl=-1.25：2（光度写反）",
+                "MXZ-FO-2611388 合并二维表（168）.xls / 原单 sph=-2.75 cyl=-1.50：2 → 二维表 sph=+2.75 cyl=-1.50：2（光度写反）",
+                "MXZ-FO-2611388 合并二维表（168）.xls / 原单 sph=-3.75 cyl=0.00：10 → 二维表 sph=+3.75 cyl=0.00：10（光度写反）"
+              ],
+              "hidden": false,
+              "kind": "power",
+              "area": "合并二维表 光度区"
+            }
+          ]
+        },
+        "二维表填位": {
+          "status": "不一致",
+          "detail": "二维表数量实为「286」，应为「291」（原因：客户PO为数量来源）；sph=-0.50 cyl=-1.25：10 → 5",
+          "findings": [
+            {
+              "detail": "二维表数量实为「286」，应为「291」（原因：客户PO为数量来源）",
+              "level": "不一致",
+              "should": "291",
+              "actual": "286",
+              "locations": [
+                "MXZ-FO-2611388 合并二维表（168）.xls / 合计：来源PO 291 副，二维表 286 副"
+              ],
+              "hidden": false
+            },
+            {
+              "detail": "sph=-0.50 cyl=-1.25：10 → 5",
+              "level": "不一致",
+              "should": "—",
+              "actual": "—",
+              "locations": [
+                "MXZ-FO-2611388 合并二维表（168）.xls / sph=-0.50 cyl=-1.25：10→5（原单10，二维表5）"
+              ],
+              "hidden": false,
+              "kind": "power",
+              "area": "合并二维表 光度区"
+            }
+          ]
+        },
+        "数量金额": {
+          "status": "不一致",
+          "detail": "二维表合计 286 ≠ PI 总数量 291，差 -5",
+          "findings": [
+            {
+              "detail": "二维表合计 286 ≠ PI 总数量 291，差 -5",
+              "level": "不一致",
+              "should": "291",
+              "actual": "286",
+              "locations": [
+                "MXZ-FO-2611388 合并二维表（168）.xls",
+                "..\\..\\..\\..\\PI-MXZ-FO-2611388.xlsx"
+              ],
+              "hidden": false
+            }
+          ]
+        },
+        "需确认": {
+          "status": "通过",
+          "detail": "",
+          "findings": []
+        }
+      },
+      "name_verdict": "已映射"
+    }
+  ]
+}

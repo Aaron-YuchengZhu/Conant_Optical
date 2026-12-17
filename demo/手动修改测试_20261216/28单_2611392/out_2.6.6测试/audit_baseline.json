@@ -1,0 +1,30 @@
+{
+  "GeneratedAt": "2026-12-16 12:56:18",
+  "BaselineVersion": 1,
+  "Files": [
+    {
+      "file": "MXZ-FO-2611392 FOR 1.61 AS UV400 HMCEMI-CONANT minus.xls",
+      "order": "MXZ-FO-2611392",
+      "role": "",
+      "sha256": "DD67DE30B70F841CD1FA8D4C369BD0A41A4F85934F55FB498868B8FCC158315A",
+      "size": 50176,
+      "modified": "2026-12-15 10:50:41"
+    },
+    {
+      "file": "MXZ-FO-2611392 合并二维表（780）.xls",
+      "order": "MXZ-FO-2611392",
+      "role": "",
+      "sha256": "87A1A957AAD244A682AF923DB637BC525A6C25AA26ED0D1044F8A5A1B96310EF",
+      "size": 133120,
+      "modified": "2026-12-16 08:20:57"
+    },
+    {
+      "file": "PI-MXZ-FO-2611392.xlsx",
+      "order": "MXZ-FO-2611392",
+      "role": "",
+      "sha256": "FD89E723655D248729397EA527E94C907D182C83387E4A339E71B7A875949BD6",
+      "size": 6348,
+      "modified": "2026-12-15 10:50:41"
+    }
+  ]
+}

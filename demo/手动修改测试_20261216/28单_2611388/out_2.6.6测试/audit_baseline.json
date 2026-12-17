@@ -1,0 +1,30 @@
+{
+  "GeneratedAt": "2026-12-16 12:56:16",
+  "BaselineVersion": 1,
+  "Files": [
+    {
+      "file": "MXZ-FO-2611388 FOR 1.6 FAS UV400 ETC-朝日 minus.xls",
+      "order": "MXZ-FO-2611388",
+      "role": "",
+      "sha256": "81515C0DEC2EF56A9249EA6190136791FF1A111BC9BE65ABECEA6EA7A402C3FB",
+      "size": 50176,
+      "modified": "2026-12-15 10:50:41"
+    },
+    {
+      "file": "MXZ-FO-2611388 合并二维表（168）.xls",
+      "order": "MXZ-FO-2611388",
+      "role": "",
+      "sha256": "04A702153872BB0A700BD5E4B71A8F774C3F45BB6F19494A95936FD184F499E3",
+      "size": 100864,
+      "modified": "2026-12-16 10:24:26"
+    },
+    {
+      "file": "PI-MXZ-FO-2611388.xlsx",
+      "order": "MXZ-FO-2611388",
+      "role": "",
+      "sha256": "B1F6D9EBBB7445270F6B0670D4BE4A5CADA07F2F6FE23D3333A0A92220141C10",
+      "size": 6398,
+      "modified": "2026-12-15 10:50:41"
+    }
+  ]
+}
