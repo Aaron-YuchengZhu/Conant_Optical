@@ -23,7 +23,7 @@
 | `订单核对标准化空表.xlsx` | 标准表模板（空表） |
 | `README.md` / `CHANGELOG.md` | 使用说明 / 逐版本修改记录 |
 
-`demo/` 中的订单源文件用于演示检出效果，包含真实订单号、客户名与 PO/二维表/PI 原件，用户已确认原样上传；使用时不要改动原件，复制后测试。OCR 依赖约 165 MB，超出单文件入库限制，放在 [GitHub Releases](https://github.com/Aaron-YuchengZhu/order-audit/releases)，仓库 `release/` 只放 skill 本体与说明。
+`demo/` 中的订单源文件用于演示检出效果，包含真实订单号、客户名与 PO/二维表/PI 原件，用户已确认原样上传；使用时不要改动原件，复制后测试。OCR 依赖约 165 MB，超出单文件入库限制，放在 [GitHub Releases](https://github.com/Aaron-YuchengZhu/order-audit/releases)；Release 中完整包名为 ASCII 的 `order-audit-v2.6.6-full-py313-win64.zip`，与本地中文名完整包 SHA256 一致（`b6382ad9…`）。仓库 `release/` 只放 skill 本体与说明。
 
 ---
 
